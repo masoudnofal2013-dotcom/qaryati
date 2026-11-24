@@ -40,8 +40,8 @@ Implemented with Prisma on the `Landmark` model:
 
 - **Measured gain (same data, same script):** p95 701.51 → 140.53 ms (−80 %), average 254.65 → 42.93 ms
   (−83 %), throughput 47.6 → 74.5 req/s (+56 %), error rate 0 % in both runs. Single query 169.9 → 2.2 ms.
-- **Cost:** one more index to maintain on writes. To be quantified with the write scenario
-  (`k6/write-landmarks.js`).
+- **Cost:** one more index to maintain on writes. Measured with the write scenario at 20 create+update/s
+  with the index in place: create p95 25.86 ms, update p95 17.33 ms, 0 % errors — no write problem.
 - The existing single-column `villageId` index becomes redundant for this query (the composite index has
   `villageId` as its leading column); removing it can be considered later, after checking other queries.
 - The same pattern applies to `HeritageItem`, `EconomicActivity` and `PublicFacility` if their data grows;

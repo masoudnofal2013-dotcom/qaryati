@@ -2,9 +2,9 @@
 
 **Owner:** Member 4 · **Tool:** k6 v2.4.0 · **Scope (this round):** village landmarks endpoints
 
-> Status: the read scenario has a full before/after cycle. The write scenario, the authenticated
-> login step and the village-search scenario will be added when the Auth and Villages modules are merged
-> (see §7).
+> Status: the read scenario has a full before/after cycle; the write scenario has a measured run with the
+> new index in place. The authenticated login step and the village-search scenario will be added when the
+> Auth and Villages modules are merged (see §8).
 
 ## 1. Test environment
 
@@ -118,10 +118,34 @@ Same script, same data — `k6/results/read-after.json`
 The p95 target (< 500 ms) is now met with a wide margin. Throughput rose because each request holds
 a database connection for a much shorter time, so the same 50 users complete more iterations.
 
-## 7. Remaining work and known limitations
+## 7. Write-oriented scenario
 
-- **Write scenario:** script ready (`k6/write-landmarks.js`); results to be added. An extra index adds a
-  small cost to every insert — the write run will measure it.
+`k6/write-landmarks.js` — constant **20 iterations/s** for 1 minute (each iteration = 1 create + 1 update),
+run **with the composite index in place**, so the extra index-maintenance cost is included.
+Results: `k6/results/write-baseline.json`
+
+| Metric | All requests | `POST` create | `PATCH` update |
+|---|---|---|---|
+| Average | 15.33 ms | 18.67 ms | 11.99 ms |
+| Median | 9.98 ms | 10.19 ms | 9.79 ms |
+| p90 | 16.25 ms | 19.79 ms | 14.37 ms |
+| **p95** | **23.21 ms** | **25.86 ms** | **17.33 ms** |
+| Max | 719.76 ms | 719.76 ms | 125.13 ms |
+
+| Metric | Value |
+|---|---|
+| Throughput | **39.8 req/s** (2,400 requests, 1,200 iterations) |
+| Error rate | **0.00 %** (all 2,400 checks passed) |
+| Dropped iterations | 1 of 1,201 |
+
+All thresholds passed (p95 < 800 ms for create and update, error rate < 1 %). The single 720 ms maximum is
+an isolated outlier at the start of the run (p95 is 26 ms); it does not indicate a write bottleneck.
+**Conclusion:** the new index does not create a write problem at this load — write p95 stays around 25 ms.
+
+## 8. Remaining work and known limitations
+
+- **Write scenario without the index:** the write run above was taken with the index in place; a run on
+  the old schema could isolate the exact index cost (expected to be small given the 25 ms p95).
 - **Authentication:** the write scenario must log in first; added once the Auth module is merged.
 - **Village search:** a read scenario on `GET /api/v1/villages?search=…` will be added when the
   Villages module is merged.
