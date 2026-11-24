@@ -14,6 +14,7 @@ import { LandmarksModule } from './modules/landmarks/landmarks.module';
 import { HeritageModule } from './modules/heritage/heritage.module';
 import { EconomyModule } from './modules/economy/economy.module';
 import { FacilitiesModule } from './modules/facilities/facilities.module';
+import { DatabaseModule } from './database/database.module';
 
 @Module({
   imports: [
@@ -29,6 +30,7 @@ import { FacilitiesModule } from './modules/facilities/facilities.module';
     HeritageModule,
     EconomyModule,
     FacilitiesModule,
+    DatabaseModule,
   ],
   controllers: [AppController],
   providers: [AppService],

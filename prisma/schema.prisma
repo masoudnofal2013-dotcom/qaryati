@@ -1,0 +1,343 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  ADMIN
+  EDITOR
+  CONTRIBUTOR
+}
+
+enum VerificationStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+enum VillageNameType {
+  HISTORICAL
+  FORMER
+  ALTERNATIVE
+  TRANSLITERATION
+}
+
+enum PlaceType {
+  VILLAGE
+  CITY
+  TOWN
+  OTHER
+}
+
+enum SourceType {
+  BOOK
+  WEBSITE
+  OFFICIAL_STATISTICS
+  JOURNAL
+  ARCHIVE
+  ORAL_HISTORY
+  OTHER
+}
+
+enum LandmarkType {
+  ARCHAEOLOGICAL
+  TRADITIONAL_BUILDING
+  SPRING
+  RELIGIOUS
+  VIEWPOINT
+  OTHER
+}
+
+enum HeritageType {
+  CRAFT
+  FOOD
+  AGRICULTURAL_PRACTICE
+  TRADITION
+  OTHER
+}
+
+enum EconomicType {
+  CROP
+  CRAFT
+  INDUSTRY
+  LIVESTOCK
+  OTHER
+}
+
+enum FacilityType {
+  SCHOOL
+  CLINIC
+  LIBRARY
+  COMMUNITY_CENTER
+  PARK
+  SPORTS_FACILITY
+  OTHER
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  VERIFY
+  REJECT
+}
+
+model User {
+  id                   String             @id @default(uuid()) @db.Uuid
+  name                 String
+  email                String             @unique
+  passwordHash         String
+  role                 Role               @default(CONTRIBUTOR)
+  isActive             Boolean            @default(true)
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+  auditLogs            AuditLog[]
+  submittedPopulations PopulationRecord[] @relation("PopulationSubmitter")
+  reviewedPopulations  PopulationRecord[] @relation("PopulationReviewer")
+}
+
+model Governorate {
+  id               String           @id @default(uuid()) @db.Uuid
+  nameAr           String           @unique
+  nameEn           String?          @unique
+  localAuthorities LocalAuthority[]
+  villages         Village[]
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+}
+
+model LocalAuthority {
+  id            String      @id @default(uuid()) @db.Uuid
+  nameAr        String
+  nameEn        String?
+  type          String
+  governorateId String      @db.Uuid
+  governorate   Governorate @relation(fields: [governorateId], references: [id], onDelete: Restrict)
+  villages      Village[]
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  @@unique([governorateId, nameAr])
+}
+
+model Village {
+  id                  String             @id @default(uuid()) @db.Uuid
+  nameAr              String
+  nameEn              String?
+  nameOrigin          String?            @db.Text
+  governorateId       String             @db.Uuid
+  governorate         Governorate        @relation(fields: [governorateId], references: [id], onDelete: Restrict)
+  localAuthorityId    String?            @db.Uuid
+  localAuthority      LocalAuthority?    @relation(fields: [localAuthorityId], references: [id], onDelete: Restrict)
+  latitude            Float?
+  longitude           Float?
+  elevationMeters     Float?
+  areaKm2             Float?
+  locationDescription String?            @db.Text
+  historicalOverview  String?            @db.Text
+  historySourceId     String?            @db.Uuid
+  historySource       Source?            @relation(fields: [historySourceId], references: [id], onDelete: Restrict)
+  status              VerificationStatus @default(PENDING)
+  names               VillageName[]
+  nearbyPlaces        NearbyPlace[]      @relation("NearbyOrigin")
+  nearbyOf            NearbyPlace[]      @relation("NearbyTarget")
+  populationRecords   PopulationRecord[]
+  historicalEvents    HistoricalEvent[]
+  landmarks           Landmark[]
+  heritageItems       HeritageItem[]
+  economicActivities  EconomicActivity[]
+  publicFacilities    PublicFacility[]
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  @@index([governorateId])
+  @@index([localAuthorityId])
+  @@index([nameAr])
+  @@index([nameEn])
+}
+
+model VillageName {
+  id        String             @id @default(uuid()) @db.Uuid
+  villageId String             @db.Uuid
+  village   Village            @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  name      String
+  type      VillageNameType
+  period    String?
+  sourceId  String?            @db.Uuid
+  source    Source?            @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  status    VerificationStatus @default(PENDING)
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @updatedAt
+
+  @@index([villageId])
+  @@index([name])
+}
+
+model NearbyPlace {
+  id               String             @id @default(uuid()) @db.Uuid
+  villageId        String             @db.Uuid
+  village          Village            @relation("NearbyOrigin", fields: [villageId], references: [id], onDelete: Restrict)
+  relatedVillageId String?            @db.Uuid
+  relatedVillage   Village?           @relation("NearbyTarget", fields: [relatedVillageId], references: [id], onDelete: Restrict)
+  nameAr           String
+  nameEn           String?
+  type             PlaceType
+  distanceKm       Float?
+  status           VerificationStatus @default(PENDING)
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  @@index([villageId])
+  @@index([relatedVillageId])
+}
+
+model Source {
+  id                  String             @id @default(uuid()) @db.Uuid
+  title               String
+  author              String?
+  type                SourceType
+  url                 String?
+  year                Int?
+  status              VerificationStatus @default(PENDING)
+  populationRecords   PopulationRecord[]
+  historicalEvents    HistoricalEvent[]
+  historicalOverviews Village[]
+  villageNames        VillageName[]
+  landmarks           Landmark[]
+  heritageItems       HeritageItem[]
+  economicActivities  EconomicActivity[]
+  publicFacilities    PublicFacility[]
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+}
+
+model PopulationRecord {
+  id            String             @id @default(uuid()) @db.Uuid
+  villageId     String             @db.Uuid
+  village       Village            @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  sourceId      String             @db.Uuid
+  source        Source             @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  population    Int
+  year          Int
+  status        VerificationStatus @default(PENDING)
+  submittedById String             @db.Uuid
+  submittedBy   User               @relation("PopulationSubmitter", fields: [submittedById], references: [id], onDelete: Restrict)
+  reviewedById  String?            @db.Uuid
+  reviewedBy    User?              @relation("PopulationReviewer", fields: [reviewedById], references: [id], onDelete: Restrict)
+  reviewedAt    DateTime?
+  reviewNote    String?
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  @@unique([villageId, year, sourceId, population])
+  @@index([villageId, year])
+  @@index([sourceId])
+  @@index([status])
+}
+
+model HistoricalEvent {
+  id          String             @id @default(uuid()) @db.Uuid
+  villageId   String             @db.Uuid
+  village     Village            @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  sourceId    String             @db.Uuid
+  source      Source             @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  title       String
+  description String             @db.Text
+  year        Int?
+  date        DateTime?          @db.Date
+  status      VerificationStatus @default(PENDING)
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  @@index([villageId, year])
+  @@index([sourceId])
+}
+
+model Landmark {
+  id          String             @id @default(uuid()) @db.Uuid
+  villageId   String             @db.Uuid
+  village     Village            @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  name        String
+  type        LandmarkType
+  description String?            @db.Text
+  latitude    Float?
+  longitude   Float?
+  sourceId    String?            @db.Uuid
+  source      Source?            @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  status      VerificationStatus @default(PENDING)
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  @@index([villageId])
+}
+
+model HeritageItem {
+  id          String             @id @default(uuid()) @db.Uuid
+  villageId   String             @db.Uuid
+  village     Village            @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  name        String
+  type        HeritageType
+  description String?            @db.Text
+  sourceId    String?            @db.Uuid
+  source      Source?            @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  status      VerificationStatus @default(PENDING)
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  @@index([villageId])
+}
+
+model EconomicActivity {
+  id          String             @id @default(uuid()) @db.Uuid
+  villageId   String             @db.Uuid
+  village     Village            @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  name        String
+  type        EconomicType
+  description String?            @db.Text
+  sourceId    String?            @db.Uuid
+  source      Source?            @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  status      VerificationStatus @default(PENDING)
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  @@index([villageId])
+}
+
+model PublicFacility {
+  id          String             @id @default(uuid()) @db.Uuid
+  villageId   String             @db.Uuid
+  village     Village            @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  name        String
+  type        FacilityType
+  description String?            @db.Text
+  latitude    Float?
+  longitude   Float?
+  sourceId    String?            @db.Uuid
+  source      Source?            @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  status      VerificationStatus @default(PENDING)
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  @@index([villageId])
+}
+
+model AuditLog {
+  id         String      @id @default(uuid()) @db.Uuid
+  actorId    String      @db.Uuid
+  actor      User        @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  action     AuditAction
+  entityType String
+  entityId   String      @db.Uuid
+  before     Json?
+  after      Json?
+  requestId  String?
+  createdAt  DateTime    @default(now())
+
+  @@index([entityType, entityId])
+  @@index([actorId, createdAt])
+}
