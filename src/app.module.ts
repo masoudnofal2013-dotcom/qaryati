@@ -1,20 +1,34 @@
 import { Module } from '@nestjs/common';
-import { createObserveModule } from '@nestjs/observe';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 
-export const { ObserveModule, ObserveInstrument } = createObserveModule();
+import { AuthModule } from './modules/auth/auth.module';
+import { UsersModule } from './modules/users/users.module';
+import { AuditModule } from './modules/audit/audit.module';
+import { VillagesModule } from './modules/villages/villages.module';
+import { GeographyModule } from './modules/geography/geography.module';
+import { SourcesModule } from './modules/sources/sources.module';
+import { PopulationModule } from './modules/population/population.module';
+import { HistoryModule } from './modules/history/history.module';
+import { LandmarksModule } from './modules/landmarks/landmarks.module';
+import { HeritageModule } from './modules/heritage/heritage.module';
+import { EconomyModule } from './modules/economy/economy.module';
+import { FacilitiesModule } from './modules/facilities/facilities.module';
 
 @Module({
   imports: [
-    // Distributed tracing, auto-correlated logs, request/job metrics, error
-    // telemetry, alarms, and more — out of the box. Sign up at https://observe.nestjs.com,
-    // then run `npx @nestjs/observe link` to write your key pair into .env.
-    ObserveModule.forRoot({
-      appKey: process.env.OBSERVE_APP_KEY ?? 'YOUR_APP_KEY',
-      appSecret: process.env.OBSERVE_APP_SECRET ?? 'YOUR_APP_SECRET',
-      serviceId: 'qaryati',
-    }),
+    AuthModule,
+    UsersModule,
+    AuditModule,
+    VillagesModule,
+    GeographyModule,
+    SourcesModule,
+    PopulationModule,
+    HistoryModule,
+    LandmarksModule,
+    HeritageModule,
+    EconomyModule,
+    FacilitiesModule,
   ],
   controllers: [AppController],
   providers: [AppService],
