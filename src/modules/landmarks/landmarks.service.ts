@@ -1,6 +1,7 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { Landmark, VerificationStatus } from '../../generated/prisma/client';
 import { Paginated, toPaginated } from '../../common/pagination-query.dto';
+import { assertCoordinatesPair, villageNotFound } from '../../common/village-content.rules';
 import { CreateLandmarkDto } from './dto/create-landmark.dto';
 import { LandmarkQueryDto } from './dto/landmark-query.dto';
 import { UpdateLandmarkDto } from './dto/update-landmark.dto';
@@ -28,19 +29,21 @@ export class LandmarksService {
 
   async getById(id: string): Promise<Landmark> {
     const landmark = await this.repo.findById(id);
-    if (!landmark) throw this.notFound(id);
+    if (!landmark) {
+      throw new NotFoundException({ code: 'LANDMARK_NOT_FOUND', message: `Landmark ${id} not found` });
+    }
     return landmark;
   }
 
   async create(villageId: string, dto: CreateLandmarkDto): Promise<Landmark> {
     await this.assertVillageExists(villageId);
-    this.assertCoordinatesPair(dto.latitude, dto.longitude);
+    assertCoordinatesPair(dto.latitude, dto.longitude);
     return this.repo.create({ ...dto, villageId, status: VerificationStatus.PENDING });
   }
 
   async update(id: string, dto: UpdateLandmarkDto): Promise<Landmark> {
     const before = await this.getById(id);
-    this.assertCoordinatesPair(dto.latitude ?? before.latitude, dto.longitude ?? before.longitude);
+    assertCoordinatesPair(dto.latitude ?? before.latitude, dto.longitude ?? before.longitude);
     return this.repo.update(id, dto);
   }
 
@@ -49,25 +52,7 @@ export class LandmarksService {
     await this.repo.delete(id);
   }
 
-  // ---- domain rules ----
-
   private async assertVillageExists(villageId: string): Promise<void> {
-    if (!(await this.repo.villageExists(villageId))) {
-      throw new NotFoundException({ code: 'VILLAGE_NOT_FOUND', message: `Village ${villageId} not found` });
-    }
-  }
-
-  /** A location only makes sense as a full pair. */
-  private assertCoordinatesPair(lat?: number | null, lng?: number | null): void {
-    if ((lat == null) !== (lng == null)) {
-      throw new BadRequestException({
-        code: 'INVALID_COORDINATES',
-        message: 'latitude and longitude must be provided together',
-      });
-    }
-  }
-
-  private notFound(id: string) {
-    return new NotFoundException({ code: 'LANDMARK_NOT_FOUND', message: `Landmark ${id} not found` });
+    if (!(await this.repo.villageExists(villageId))) throw villageNotFound(villageId);
   }
 }
