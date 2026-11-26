@@ -12,6 +12,11 @@ import {
 
 import { PrismaService } from '../../database/prisma.service';
 import { writeAudit } from '../audit/audit.service';
+import {
+  assertNotAuthor,
+  expectedVersion,
+  STALE_REVIEW_MESSAGE,
+} from '../../common/review-rules';
 
 import { CreateSourceDto } from './dto/create-source.dto';
 import { QuerySourcesDto } from './dto/query-sources.dto';
@@ -156,12 +161,12 @@ export class SourcesService {
     }
   }
 
-  verify(id: string, actorId: string, note?: string) {
-    return this.review(id, actorId, VerificationStatus.VERIFIED, note);
+  verify(id: string, actorId: string, note?: string, expectedUpdatedAt?: string) {
+    return this.review(id, actorId, VerificationStatus.VERIFIED, note, expectedUpdatedAt);
   }
 
-  reject(id: string, actorId: string, note: string) {
-    return this.review(id, actorId, VerificationStatus.REJECTED, note);
+  reject(id: string, actorId: string, note: string, expectedUpdatedAt?: string) {
+    return this.review(id, actorId, VerificationStatus.REJECTED, note, expectedUpdatedAt);
   }
 
   private async review(
@@ -169,20 +174,29 @@ export class SourcesService {
     actorId: string,
     status: VerificationStatus,
     note?: string,
+    expectedUpdatedAt?: string,
   ) {
     return this.runTransaction(async (tx) => {
       const before = await this.getSource(tx, id);
+
+      // Four-eyes: whoever created or edited the source cannot review it.
+      await assertNotAuthor(tx, 'Source', id, actorId);
 
       const { count } = await tx.source.updateMany({
         where: {
           id,
           status: VerificationStatus.PENDING,
+          ...expectedVersion(expectedUpdatedAt),
         },
         data: { status },
       });
 
       if (count === 0) {
-        throw new ConflictException('Only pending sources can be reviewed');
+        throw new ConflictException(
+          before.status === VerificationStatus.PENDING
+            ? STALE_REVIEW_MESSAGE
+            : 'Only pending sources can be reviewed',
+        );
       }
 
       const after = await tx.source.findUniqueOrThrow({

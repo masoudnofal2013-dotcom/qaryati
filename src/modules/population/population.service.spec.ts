@@ -29,7 +29,7 @@ describe('PopulationService', () => {
       update: jest.fn(),
       updateMany: jest.fn(),
     },
-    auditLog: { create: jest.fn() },
+    auditLog: { create: jest.fn(), findFirst: jest.fn() },
     $transaction: jest.fn(),
     $queryRaw: jest.fn(),
   };
@@ -46,6 +46,7 @@ describe('PopulationService', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    prisma.auditLog.findFirst.mockResolvedValue(null); // reviewer is not the author by default
     // Run the transaction callback against the same mock so tx.* calls are recorded.
     prisma.$transaction.mockImplementation((callback: (tx: typeof prisma) => unknown) =>
       callback(prisma),
@@ -88,6 +89,83 @@ describe('PopulationService', () => {
     });
   });
 
+  describe('public visibility', () => {
+    it('returns 404 to visitors for a village that is not verified', async () => {
+      prisma.village.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.getHistory(VILLAGE_ID, { status: VerificationStatus.VERIFIED }, true),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(prisma.village.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ id: VILLAGE_ID, status: VerificationStatus.VERIFIED }),
+        }),
+      );
+      expect(prisma.populationRecord.findMany).not.toHaveBeenCalled();
+    });
+
+    it('only returns verified records with a verified source and a public village', async () => {
+      prisma.village.findUnique.mockResolvedValue({ id: VILLAGE_ID });
+      prisma.populationRecord.findMany.mockResolvedValue([]);
+
+      // Even if a visitor asks for PENDING, the public filter wins.
+      await service.getHistory(VILLAGE_ID, { status: VerificationStatus.PENDING }, true);
+
+      expect(prisma.populationRecord.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            status: VerificationStatus.VERIFIED,
+            source: { is: { status: VerificationStatus.VERIFIED } },
+            village: { is: expect.objectContaining({ status: VerificationStatus.VERIFIED }) },
+          }),
+        }),
+      );
+    });
+
+    it('hides a single record from visitors unless it is public', async () => {
+      prisma.populationRecord.findUnique.mockResolvedValue(null);
+
+      await expect(service.findOne(RECORD_ID, true)).rejects.toBeInstanceOf(NotFoundException);
+      expect(prisma.populationRecord.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            id: RECORD_ID,
+            status: VerificationStatus.VERIFIED,
+            source: { is: { status: VerificationStatus.VERIFIED } },
+          }),
+        }),
+      );
+    });
+
+    it('lets editors filter the review queue by status', async () => {
+      prisma.village.findUnique.mockResolvedValue({ id: VILLAGE_ID });
+      prisma.populationRecord.findMany.mockResolvedValue([]);
+
+      await service.getHistory(VILLAGE_ID, { status: VerificationStatus.PENDING }, false);
+
+      const where = prisma.populationRecord.findMany.mock.calls[0][0].where;
+      expect(where.status).toBe(VerificationStatus.PENDING);
+      expect(where.source).toBeUndefined();
+    });
+  });
+
+  describe('populationByGovernorate (raw SQL)', () => {
+    it('reports conflicts and a min/max range instead of picking one value silently', async () => {
+      prisma.$queryRaw.mockResolvedValue([]);
+
+      await service.populationByGovernorate();
+
+      const sql = (prisma.$queryRaw.mock.calls[0][0] as string[]).join('?');
+      expect(sql).toContain('"villagesWithConflict"');
+      expect(sql).toContain('"totalPopulationMin"');
+      expect(sql).toContain('"totalPopulationMax"');
+      // Only public data is counted.
+      expect(sql).toMatch(/pr\."status" = 'VERIFIED'/);
+      expect(sql).toMatch(/s\."status" = 'VERIFIED'/);
+      expect(sql).toMatch(/v\."status" = 'VERIFIED'/);
+    });
+  });
+
   describe('getHistory', () => {
     it('groups records by year and flags years where sources disagree', async () => {
       prisma.village.findUnique.mockResolvedValue({ id: VILLAGE_ID });
@@ -107,6 +185,35 @@ describe('PopulationService', () => {
   });
 
   describe('update', () => {
+    it('does not change the record if it was reviewed while being edited (race)', async () => {
+      // Read sees PENDING, but a reviewer commits first: the conditional write updates 0 rows.
+      prisma.populationRecord.findUnique.mockResolvedValue(pendingRecord);
+      prisma.populationRecord.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(service.update(RECORD_ID, { population: 2600 }, EDITOR_ID)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(prisma.populationRecord.updateMany).toHaveBeenCalledWith({
+        where: { id: RECORD_ID, status: VerificationStatus.PENDING },
+        data: { population: 2600 },
+      });
+      expect(prisma.populationRecord.update).not.toHaveBeenCalled();
+      expect(prisma.auditLog.create).not.toHaveBeenCalled();
+    });
+
+    it('updates a pending record and audits before/after', async () => {
+      prisma.populationRecord.findUnique.mockResolvedValue(pendingRecord);
+      prisma.populationRecord.updateMany.mockResolvedValue({ count: 1 });
+      prisma.populationRecord.findUniqueOrThrow.mockResolvedValue({ ...pendingRecord, population: 2600 });
+
+      const result = await service.update(RECORD_ID, { population: 2600 }, EDITOR_ID);
+
+      expect(result.population).toBe(2600);
+      expect(prisma.auditLog.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ action: AuditAction.UPDATE, actorId: EDITOR_ID }),
+      });
+    });
+
     it('does not allow editing a record that was already reviewed', async () => {
       prisma.populationRecord.findUnique.mockResolvedValue({
         ...pendingRecord,
@@ -140,6 +247,35 @@ describe('PopulationService', () => {
       await expect(service.verify(RECORD_ID, SUBMITTER_ID)).rejects.toBeInstanceOf(
         ForbiddenException,
       );
+    });
+
+    it('does not let an editor approve a record they edited (audit-based four-eyes)', async () => {
+      prisma.populationRecord.findUnique.mockResolvedValue(pendingRecord);
+      prisma.auditLog.findFirst.mockResolvedValue({ id: 'audit-update-by-editor' });
+
+      await expect(service.verify(RECORD_ID, EDITOR_ID)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.auditLog.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ entityType: 'PopulationRecord', actorId: EDITOR_ID }),
+        }),
+      );
+      expect(prisma.populationRecord.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('refuses a review when the record changed after the reviewer loaded it', async () => {
+      const loadedAt = '2026-11-26T10:00:00.000Z';
+      prisma.populationRecord.findUnique.mockResolvedValue(pendingRecord); // still pending
+      prisma.populationRecord.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(
+        service.verify(RECORD_ID, EDITOR_ID, undefined, loadedAt),
+      ).rejects.toThrow(/changed after you loaded it/);
+      expect(prisma.populationRecord.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: RECORD_ID, status: VerificationStatus.PENDING, updatedAt: new Date(loadedAt) },
+        }),
+      );
+      expect(prisma.auditLog.create).not.toHaveBeenCalled();
     });
 
     it('returns 409 when the record is no longer pending', async () => {

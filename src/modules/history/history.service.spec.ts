@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
@@ -30,7 +31,7 @@ describe('HistoryService', () => {
       update: jest.fn(),
       updateMany: jest.fn(),
     },
-    auditLog: { create: jest.fn() },
+    auditLog: { create: jest.fn(), findFirst: jest.fn() },
     $transaction: jest.fn(),
   };
 
@@ -53,6 +54,7 @@ describe('HistoryService', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    prisma.auditLog.findFirst.mockResolvedValue(null); // reviewer is not the author by default
     // Supports both forms: interactive callback and an array of queries.
     prisma.$transaction.mockImplementation((arg: unknown) =>
       Array.isArray(arg) ? Promise.all(arg) : (arg as (tx: typeof prisma) => unknown)(prisma),
@@ -114,6 +116,38 @@ describe('HistoryService', () => {
     });
   });
 
+  describe('public visibility', () => {
+    it('returns 404 to visitors for a village that is not verified', async () => {
+      prisma.village.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.getTimeline(VILLAGE_ID, { status: VerificationStatus.VERIFIED, page: 1, limit: 50 }, true),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(prisma.village.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ status: VerificationStatus.VERIFIED }),
+        }),
+      );
+    });
+
+    it('only returns verified events with a verified source and a public village', async () => {
+      prisma.historicalEvent.findMany.mockResolvedValue([]);
+      prisma.historicalEvent.count.mockResolvedValue(0);
+
+      await service.getTimeline(VILLAGE_ID, { status: VerificationStatus.PENDING, page: 1, limit: 50 }, true);
+
+      expect(prisma.historicalEvent.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            status: VerificationStatus.VERIFIED,
+            source: { is: { status: VerificationStatus.VERIFIED } },
+            village: { is: expect.objectContaining({ status: VerificationStatus.VERIFIED }) },
+          }),
+        }),
+      );
+    });
+  });
+
   describe('getTimeline', () => {
     it('returns events with pagination metadata', async () => {
       prisma.historicalEvent.findMany.mockResolvedValue([pendingEvent]);
@@ -138,6 +172,58 @@ describe('HistoryService', () => {
       await expect(service.update(EVENT_ID, { title: 'x' }, USER_ID)).rejects.toBeInstanceOf(
         ConflictException,
       );
+    });
+
+    it('does not change the event if it was reviewed while being edited (race)', async () => {
+      prisma.historicalEvent.findUnique.mockResolvedValue(pendingEvent);
+      prisma.historicalEvent.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(service.update(EVENT_ID, { title: 'New title' }, EDITOR_ID)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(prisma.historicalEvent.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: EVENT_ID, status: VerificationStatus.PENDING } }),
+      );
+      expect(prisma.historicalEvent.update).not.toHaveBeenCalled();
+      expect(prisma.auditLog.create).not.toHaveBeenCalled();
+    });
+
+    it('does not let the author of an event verify it (four-eyes via audit log)', async () => {
+      prisma.historicalEvent.findUnique.mockResolvedValue(pendingEvent);
+      prisma.auditLog.findFirst.mockResolvedValue({ id: 'audit-create-by-user' });
+
+      await expect(service.verify(EVENT_ID, USER_ID)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.historicalEvent.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('refuses a review when the event changed after the reviewer loaded it', async () => {
+      const loadedAt = '2026-11-26T10:00:00.000Z';
+      prisma.historicalEvent.findUnique.mockResolvedValue(pendingEvent);
+      prisma.historicalEvent.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(service.verify(EVENT_ID, EDITOR_ID, undefined, loadedAt)).rejects.toThrow(
+        /changed after you loaded it/,
+      );
+      expect(prisma.historicalEvent.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: EVENT_ID, status: VerificationStatus.PENDING, updatedAt: new Date(loadedAt) },
+        }),
+      );
+    });
+
+    it('verifies a pending event reviewed by someone else and audits it', async () => {
+      prisma.historicalEvent.findUnique.mockResolvedValue(pendingEvent);
+      prisma.historicalEvent.updateMany.mockResolvedValue({ count: 1 });
+      prisma.historicalEvent.findUniqueOrThrow.mockResolvedValue({
+        ...pendingEvent,
+        status: VerificationStatus.VERIFIED,
+      });
+
+      await service.verify(EVENT_ID, EDITOR_ID, 'checked');
+
+      expect(prisma.auditLog.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ action: AuditAction.VERIFY, actorId: EDITOR_ID }),
+      });
     });
 
     it('returns 409 when the event is no longer pending', async () => {

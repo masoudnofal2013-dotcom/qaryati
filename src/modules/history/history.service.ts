@@ -1,4 +1,4 @@
-﻿import { writeAudit } from '../audit/audit.service';
+import { writeAudit } from '../audit/audit.service';
 import {
   BadRequestException,
   ConflictException,
@@ -12,6 +12,15 @@ import {
   VerificationStatus,
 } from '../../generated/prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import {
+  PUBLIC_REQUIRED_SOURCE_WHERE,
+  PUBLIC_VILLAGE_WHERE,
+} from '../../common/public-content-filters';
+import {
+  assertNotAuthor,
+  expectedVersion,
+  STALE_REVIEW_MESSAGE,
+} from '../../common/review-rules';
 import { CreateHistoricalEventDto } from './dto/create-historical-event.dto';
 import { QueryHistoricalEventsDto } from './dto/query-historical-events.dto';
 import { UpdateHistoricalEventDto } from './dto/update-historical-event.dto';
@@ -23,6 +32,12 @@ const EVENT_INCLUDE = {
     select: { id: true, title: true, type: true, year: true, status: true },
   },
 } satisfies Prisma.HistoricalEventInclude;
+
+/** Filter for events a visitor may see: verified, with a verified source and a public village. */
+const PUBLIC_EVENT_WHERE = {
+  ...PUBLIC_REQUIRED_SOURCE_WHERE,
+  village: { is: PUBLIC_VILLAGE_WHERE },
+} satisfies Prisma.HistoricalEventWhereInput;
 
 @Injectable()
 export class HistoryService {
@@ -60,17 +75,13 @@ export class HistoryService {
     query: QueryHistoricalEventsDto,
     verifiedOnly = false,
   ) {
-    await this.ensureVillageExists(villageId);
+    // Visitors get 404 for a village that is not public, instead of an empty list
+    // that would reveal the village exists.
+    await this.ensureVillageExists(villageId, verifiedOnly);
 
     const where: Prisma.HistoricalEventWhereInput = {
       villageId,
-      status: verifiedOnly ? VerificationStatus.VERIFIED : query.status,
-      ...(verifiedOnly
-        ? {
-            village: { is: { status: VerificationStatus.VERIFIED } },
-            source: { is: { status: VerificationStatus.VERIFIED } },
-          }
-        : {}),
+      ...(verifiedOnly ? PUBLIC_EVENT_WHERE : { status: query.status }),
       ...((query.fromYear !== undefined || query.toYear !== undefined) && {
         year: { gte: query.fromYear, lte: query.toYear },
       }),
@@ -104,16 +115,7 @@ export class HistoryService {
 
   async findOne(id: string, verifiedOnly = false) {
     const event = await this.prisma.historicalEvent.findUnique({
-      where: {
-        id,
-        ...(verifiedOnly
-          ? {
-              status: VerificationStatus.VERIFIED,
-              village: { is: { status: VerificationStatus.VERIFIED } },
-              source: { is: { status: VerificationStatus.VERIFIED } },
-            }
-          : {}),
-      },
+      where: { id, ...(verifiedOnly ? PUBLIC_EVENT_WHERE : {}) },
       include: EVENT_INCLUDE,
     });
     if (!event) {
@@ -137,9 +139,19 @@ export class HistoryService {
     const data = { ...dto, ...this.resolveDating(year, date) };
 
     return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.historicalEvent.update({
-        where: { id },
+      // Conditional write: if an editor reviewed the event after we read it,
+      // nothing is changed, so a verified event can never be edited.
+      const { count } = await tx.historicalEvent.updateMany({
+        where: { id, status: VerificationStatus.PENDING },
         data,
+      });
+      if (count === 0) {
+        throw new ConflictException(
+          'The event was reviewed while you were editing it. Reload it and try again.',
+        );
+      }
+      const updated = await tx.historicalEvent.findUniqueOrThrow({
+        where: { id },
         include: EVENT_INCLUDE,
       });
       await this.writeAudit(
@@ -154,12 +166,12 @@ export class HistoryService {
     });
   }
 
-  verify(id: string, reviewerId: string, note?: string) {
-    return this.review(id, VerificationStatus.VERIFIED, reviewerId, note);
+  verify(id: string, reviewerId: string, note?: string, expectedUpdatedAt?: string) {
+    return this.review(id, VerificationStatus.VERIFIED, reviewerId, note, expectedUpdatedAt);
   }
 
-  reject(id: string, reviewerId: string, note: string) {
-    return this.review(id, VerificationStatus.REJECTED, reviewerId, note);
+  reject(id: string, reviewerId: string, note: string, expectedUpdatedAt?: string) {
+    return this.review(id, VerificationStatus.REJECTED, reviewerId, note, expectedUpdatedAt);
   }
 
   /**
@@ -190,16 +202,28 @@ export class HistoryService {
     status: VerificationStatus,
     reviewerId: string,
     note?: string,
+    expectedUpdatedAt?: string,
   ) {
     const existing = await this.findOne(id);
 
     return this.prisma.$transaction(async (tx) => {
+      // HistoricalEvent has no submittedBy column; authorship comes from the audit log.
+      await assertNotAuthor(tx, ENTITY_TYPE, id, reviewerId);
+
       const { count } = await tx.historicalEvent.updateMany({
-        where: { id, status: VerificationStatus.PENDING },
+        where: { id, status: VerificationStatus.PENDING, ...expectedVersion(expectedUpdatedAt) },
         data: { status },
       });
       if (count === 0) {
-        throw new ConflictException('Only pending events can be reviewed');
+        const current = await tx.historicalEvent.findUnique({
+          where: { id },
+          select: { status: true },
+        });
+        throw new ConflictException(
+          current?.status === VerificationStatus.PENDING
+            ? STALE_REVIEW_MESSAGE
+            : 'Only pending events can be reviewed',
+        );
       }
       const updated = await tx.historicalEvent.findUniqueOrThrow({
         where: { id },
@@ -218,9 +242,9 @@ export class HistoryService {
     });
   }
 
-  private async ensureVillageExists(villageId: string) {
+  private async ensureVillageExists(villageId: string, publicOnly = false) {
     const village = await this.prisma.village.findUnique({
-      where: { id: villageId },
+      where: { id: villageId, ...(publicOnly ? PUBLIC_VILLAGE_WHERE : {}) },
       select: { id: true },
     });
     if (!village) {
@@ -243,7 +267,6 @@ export class HistoryService {
     }
   }
 
-  // TODO: switch to the shared AuditService once it supports running inside a transaction.
   private writeAudit(
     tx: Prisma.TransactionClient,
     actorId: string,
