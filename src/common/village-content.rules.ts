@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { AuditAction, VerificationStatus } from '../generated/prisma/client';
 import { PUBLIC_OPTIONAL_SOURCE_WHERE } from './public-content-filters';
 
@@ -27,6 +27,11 @@ export function assertCoordinatesPair(lat?: number | null, lng?: number | null):
 /** Only PENDING content can be verified or rejected; reviewed content is never silently overwritten. */
 export function notPendingConflict(label: string): ConflictException {
   return new ConflictException({ code: 'NOT_PENDING', message: `${label} is not pending review` });
+}
+
+/** Four-eyes rule (same as population, history and sources): whoever submitted an item cannot review it. */
+export function selfReviewForbidden(label: string): ForbiddenException {
+  return new ForbiddenException({ code: 'SELF_REVIEW_FORBIDDEN', message: `You cannot review a ${label.toLowerCase()} you submitted` });
 }
 
 export function reviewAuditAction(status: VerificationStatus): AuditAction {

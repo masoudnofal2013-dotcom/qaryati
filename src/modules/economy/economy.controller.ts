@@ -15,8 +15,8 @@ import { EconomyService } from './economy.service';
  *   GET    /api/v1/economic-activities/:id                   public (anonymous: VERIFIED only)
  *   POST   /api/v1/villages/:villageId/economic-activities   ADMIN, EDITOR, CONTRIBUTOR → always PENDING
  *   PATCH  /api/v1/economic-activities/:id                   ADMIN, EDITOR
- *   PATCH  /api/v1/economic-activities/:id/verify            ADMIN, EDITOR
- *   PATCH  /api/v1/economic-activities/:id/reject            ADMIN, EDITOR (note required)
+ *   PATCH  /api/v1/economic-activities/:id/verify            ADMIN, EDITOR (not the submitter)
+ *   PATCH  /api/v1/economic-activities/:id/reject            ADMIN, EDITOR, not the submitter (note required)
  *   DELETE /api/v1/economic-activities/:id                   ADMIN
  * Every write is audited in the same transaction.
  */

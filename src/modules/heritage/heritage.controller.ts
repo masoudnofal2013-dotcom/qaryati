@@ -15,8 +15,8 @@ import { HeritageService } from './heritage.service';
  *   GET    /api/v1/heritage-items/:id                   public (anonymous: VERIFIED only)
  *   POST   /api/v1/villages/:villageId/heritage-items   ADMIN, EDITOR, CONTRIBUTOR → always PENDING
  *   PATCH  /api/v1/heritage-items/:id                   ADMIN, EDITOR
- *   PATCH  /api/v1/heritage-items/:id/verify            ADMIN, EDITOR
- *   PATCH  /api/v1/heritage-items/:id/reject            ADMIN, EDITOR (note required)
+ *   PATCH  /api/v1/heritage-items/:id/verify            ADMIN, EDITOR (not the submitter)
+ *   PATCH  /api/v1/heritage-items/:id/reject            ADMIN, EDITOR, not the submitter (note required)
  *   DELETE /api/v1/heritage-items/:id                   ADMIN
  * Every write is audited in the same transaction.
  */

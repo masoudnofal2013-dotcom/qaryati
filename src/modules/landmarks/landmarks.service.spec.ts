@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { AuditAction, LandmarkType, VerificationStatus } from '../../generated/prisma/client';
 import { PUBLIC_VILLAGE_CONTENT_WHERE } from '../../common/village-content.rules';
 import { LandmarksService } from './landmarks.service';
@@ -21,6 +21,7 @@ describe('LandmarksService', () => {
       update: jest.fn().mockImplementation(async (id, data) => ({ id, ...data })),
       delete: jest.fn().mockResolvedValue({}),
       setStatusIfPending: jest.fn().mockResolvedValue(1),
+      creatorId: jest.fn().mockResolvedValue('33333333-3333-3333-3333-333333333333'),
     };
     audit = { log: jest.fn().mockResolvedValue(undefined) };
     service = new LandmarksService(repo as any, audit as any);
@@ -111,6 +112,15 @@ describe('LandmarksService', () => {
     await service.reject('x-1', actor, 'no source');
     expect(repo.setStatusIfPending).toHaveBeenCalledWith('x-1', VerificationStatus.REJECTED, tx);
     expect(audit.log).toHaveBeenCalledWith(tx, expect.objectContaining({ action: AuditAction.REJECT }));
+  });
+
+  it('forbids reviewing an item you submitted yourself', async () => {
+    repo.findById.mockResolvedValue({ id: 'x-1', status: VerificationStatus.PENDING });
+    repo.creatorId.mockResolvedValue(actor);
+    await expect(service.verify('x-1', actor)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.reject('x-1', actor, 'no')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(repo.setStatusIfPending).not.toHaveBeenCalled();
+    expect(audit.log).not.toHaveBeenCalled();
   });
 
   it('refuses to review an item that is no longer pending', async () => {

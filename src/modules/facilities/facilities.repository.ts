@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { PublicFacility, Prisma, VerificationStatus } from '../../generated/prisma/client';
+import { AuditAction, PublicFacility, Prisma, VerificationStatus } from '../../generated/prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { PUBLIC_VILLAGE_CONTENT_WHERE } from '../../common/village-content.rules';
 
@@ -45,6 +45,19 @@ export class FacilitiesRepository {
 
   delete(id: string, db: Prisma.TransactionClient = this.prisma): Promise<PublicFacility> {
     return db.publicFacility.delete({ where: { id } });
+  }
+
+  /**
+   * Who submitted the item, read from its CREATE audit entry — the content tables have no
+   * createdBy column, and the audit log is already the trusted record of who did what.
+   */
+  async creatorId(id: string): Promise<string | null> {
+    const entry = await this.prisma.auditLog.findFirst({
+      where: { entityType: 'PublicFacility', entityId: id, action: AuditAction.CREATE },
+      orderBy: { createdAt: 'asc' },
+      select: { actorId: true },
+    });
+    return entry?.actorId ?? null;
   }
 
   /** Conditional update: returns 0 when the item is no longer PENDING (e.g. two reviewers at once). */

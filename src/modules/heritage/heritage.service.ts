@@ -2,7 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { AuditAction, HeritageItem, VerificationStatus } from '../../generated/prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { Paginated, toPaginated } from '../../common/pagination-query.dto';
-import { notPendingConflict, PUBLIC_VILLAGE_CONTENT_WHERE, reviewAuditAction, villageNotFound } from '../../common/village-content.rules';
+import { notPendingConflict, PUBLIC_VILLAGE_CONTENT_WHERE, reviewAuditAction, selfReviewForbidden, villageNotFound } from '../../common/village-content.rules';
 import { CreateHeritageDto } from './dto/create-heritage.dto';
 import { HeritageQueryDto } from './dto/heritage-query.dto';
 import { UpdateHeritageDto } from './dto/update-heritage.dto';
@@ -83,6 +83,7 @@ export class HeritageService {
   /** Status change and its audit entry are written together or not at all. */
   private async review(id: string, status: VerificationStatus, actorId: string, note?: string): Promise<HeritageItem> {
     const before = await this.getById(id);
+    if ((await this.repo.creatorId(id)) === actorId) throw selfReviewForbidden(LABEL);
     return this.repo.transaction(async (tx) => {
       if ((await this.repo.setStatusIfPending(id, status, tx)) === 0) throw notPendingConflict(LABEL);
       const after = await this.repo.findById(id, false, tx);

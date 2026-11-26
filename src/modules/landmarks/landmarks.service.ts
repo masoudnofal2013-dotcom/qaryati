@@ -2,7 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { AuditAction, Landmark, VerificationStatus } from '../../generated/prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { Paginated, toPaginated } from '../../common/pagination-query.dto';
-import { assertCoordinatesPair, notPendingConflict, PUBLIC_VILLAGE_CONTENT_WHERE, reviewAuditAction, villageNotFound } from '../../common/village-content.rules';
+import { assertCoordinatesPair, notPendingConflict, PUBLIC_VILLAGE_CONTENT_WHERE, reviewAuditAction, selfReviewForbidden, villageNotFound } from '../../common/village-content.rules';
 import { CreateLandmarkDto } from './dto/create-landmark.dto';
 import { LandmarkQueryDto } from './dto/landmark-query.dto';
 import { UpdateLandmarkDto } from './dto/update-landmark.dto';
@@ -85,6 +85,7 @@ export class LandmarksService {
   /** Status change and its audit entry are written together or not at all. */
   private async review(id: string, status: VerificationStatus, actorId: string, note?: string): Promise<Landmark> {
     const before = await this.getById(id);
+    if ((await this.repo.creatorId(id)) === actorId) throw selfReviewForbidden(LABEL);
     return this.repo.transaction(async (tx) => {
       if ((await this.repo.setStatusIfPending(id, status, tx)) === 0) throw notPendingConflict(LABEL);
       const after = await this.repo.findById(id, false, tx);
