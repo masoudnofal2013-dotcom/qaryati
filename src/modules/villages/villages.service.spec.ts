@@ -1,0 +1,205 @@
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+  ServiceUnavailableException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { AuditAction, Prisma } from '../../generated/prisma/client';
+import { PrismaService } from '../../database/prisma.service';
+import { GeocodingService } from '../geography/geocoding/geocoding.service';
+import { ExternalServiceError } from '../geography/geocoding/geocoding.types';
+import { VillagesService } from './villages.service';
+
+const GOV_ID = '11111111-1111-4111-8111-111111111111';
+const OTHER_GOV_ID = '22222222-2222-4222-8222-222222222222';
+const AUTH_ID = '33333333-3333-4333-8333-333333333333';
+const VILLAGE_ID = '44444444-4444-4444-8444-444444444444';
+const USER_ID = '55555555-5555-4555-8555-555555555555';
+
+describe('VillagesService', () => {
+  let service: VillagesService;
+
+  const prisma = {
+    village: {
+      findUnique: jest.fn(),
+      findMany: jest.fn(),
+      count: jest.fn(),
+      create: jest.fn(),
+      update: jest.fn(),
+      delete: jest.fn(),
+    },
+    villageName: { findFirst: jest.fn(), create: jest.fn() },
+    governorate: { findUnique: jest.fn() },
+    localAuthority: { findUnique: jest.fn() },
+    source: { findUnique: jest.fn() },
+    auditLog: { create: jest.fn() },
+    $transaction: jest.fn(),
+    $queryRaw: jest.fn(),
+  };
+  const geocoding = { geocode: jest.fn() };
+
+  const baseQuery = { page: 1, limit: 20, sortBy: 'nameAr' as const, order: 'asc' as const };
+
+  beforeEach(async () => {
+    jest.clearAllMocks();
+    prisma.$transaction.mockImplementation((arg: unknown) =>
+      Array.isArray(arg) ? Promise.all(arg) : (arg as (tx: typeof prisma) => unknown)(prisma),
+    );
+    prisma.governorate.findUnique.mockResolvedValue({ id: GOV_ID });
+
+    const moduleRef = await Test.createTestingModule({
+      providers: [
+        VillagesService,
+        { provide: PrismaService, useValue: prisma },
+        { provide: GeocodingService, useValue: geocoding },
+      ],
+    }).compile();
+    service = moduleRef.get(VillagesService);
+  });
+
+  describe('findAll', () => {
+    it('uses the ORM when there is no search text', async () => {
+      prisma.village.findMany.mockResolvedValue([]);
+      prisma.village.count.mockResolvedValue(0);
+
+      await service.findAll(baseQuery);
+
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+      expect(prisma.village.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({ skip: 0, take: 20 }),
+      );
+    });
+
+    it('uses raw SQL for search and keeps the SQL order', async () => {
+      prisma.$queryRaw.mockResolvedValue([
+        { id: 'b', total: 2 },
+        { id: 'a', total: 2 },
+      ]);
+      prisma.village.findMany.mockResolvedValue([{ id: 'a' }, { id: 'b' }]);
+
+      const result = await service.findAll({ ...baseQuery, search: 'بيتين' });
+
+      expect(prisma.$queryRaw).toHaveBeenCalled();
+      expect(result.data.map((v) => v.id)).toEqual(['b', 'a']);
+      expect(result.meta.total).toBe(2);
+    });
+  });
+
+  describe('create', () => {
+    const dto = { nameAr: 'بيتين', governorateId: GOV_ID };
+
+    it('creates the village and writes an audit entry', async () => {
+      prisma.village.create.mockResolvedValue({ id: VILLAGE_ID });
+      await service.create(dto, USER_ID);
+      expect(prisma.auditLog.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ action: AuditAction.CREATE, entityType: 'Village' }),
+      });
+    });
+
+    it('rejects a local authority from another governorate', async () => {
+      prisma.localAuthority.findUnique.mockResolvedValue({ governorateId: OTHER_GOV_ID });
+      await expect(
+        service.create({ ...dto, localAuthorityId: AUTH_ID }, USER_ID),
+      ).rejects.toBeInstanceOf(UnprocessableEntityException);
+    });
+
+    it('rejects latitude without longitude', async () => {
+      await expect(service.create({ ...dto, latitude: 31.9 }, USER_ID)).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+    });
+
+    it('rejects an unknown governorate', async () => {
+      prisma.governorate.findUnique.mockResolvedValue(null);
+      await expect(service.create(dto, USER_ID)).rejects.toBeInstanceOf(NotFoundException);
+    });
+  });
+
+  describe('remove', () => {
+    it('returns 409 when the village still has related records', async () => {
+      prisma.village.findUnique.mockResolvedValue({ id: VILLAGE_ID });
+      prisma.village.delete.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('FK', { code: 'P2003', clientVersion: 'test' }),
+      );
+      await expect(service.remove(VILLAGE_ID, USER_ID)).rejects.toBeInstanceOf(ConflictException);
+    });
+  });
+
+  describe('geocode', () => {
+    const village = {
+      id: VILLAGE_ID,
+      nameAr: 'بيتين',
+      nameEn: 'Beitin',
+      latitude: null,
+      longitude: null,
+      governorate: { nameAr: 'رام الله والبيرة', nameEn: 'Ramallah and al-Bireh' },
+    };
+
+    it('stores the coordinates returned by the provider', async () => {
+      prisma.village.findUnique.mockResolvedValue(village);
+      geocoding.geocode.mockResolvedValue({
+        latitude: 31.92,
+        longitude: 35.24,
+        displayName: 'Beitin',
+        provider: 'nominatim',
+      });
+      prisma.village.update.mockResolvedValue({ ...village, latitude: 31.92, longitude: 35.24 });
+
+      const result = await service.geocode(VILLAGE_ID, false, USER_ID);
+
+      expect(geocoding.geocode).toHaveBeenCalledWith('Beitin, Ramallah and al-Bireh');
+      expect(result.village.latitude).toBe(31.92);
+    });
+
+    it('falls back to the village name alone when "name, governorate" is not found', async () => {
+      prisma.village.findUnique.mockResolvedValue(village);
+      geocoding.geocode
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ latitude: 32.27, longitude: 35.19, displayName: 'x', provider: 'nominatim' });
+      prisma.village.update.mockResolvedValue({ ...village, latitude: 32.27, longitude: 35.19 });
+
+      await service.geocode(VILLAGE_ID, false, USER_ID);
+
+      expect(geocoding.geocode).toHaveBeenNthCalledWith(1, 'Beitin, Ramallah and al-Bireh');
+      expect(geocoding.geocode).toHaveBeenNthCalledWith(2, 'Beitin');
+    });
+
+    it('returns 404 after trying every query form', async () => {
+      prisma.village.findUnique.mockResolvedValue(village);
+      geocoding.geocode.mockResolvedValue(null);
+      await expect(service.geocode(VILLAGE_ID, false, USER_ID)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(geocoding.geocode).toHaveBeenCalledTimes(3);
+    });
+
+    it('returns 503 when the external provider is down', async () => {
+      prisma.village.findUnique.mockResolvedValue(village);
+      geocoding.geocode.mockRejectedValue(new ExternalServiceError('down'));
+      await expect(service.geocode(VILLAGE_ID, false, USER_ID)).rejects.toBeInstanceOf(
+        ServiceUnavailableException,
+      );
+      expect(prisma.village.update).not.toHaveBeenCalled();
+    });
+
+    it('does not overwrite existing coordinates unless asked', async () => {
+      prisma.village.findUnique.mockResolvedValue({ ...village, latitude: 1, longitude: 1 });
+      await expect(service.geocode(VILLAGE_ID, false, USER_ID)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(geocoding.geocode).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('addName', () => {
+    it('rejects a duplicate name of the same type', async () => {
+      prisma.village.findUnique.mockResolvedValue({ id: VILLAGE_ID });
+      prisma.villageName.findFirst.mockResolvedValue({ id: 'existing' });
+      await expect(
+        service.addName(VILLAGE_ID, { name: 'Bethaven', type: 'HISTORICAL' }, USER_ID),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+  });
+});
