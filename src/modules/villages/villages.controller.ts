@@ -1,0 +1,92 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
+  Query,
+} from '@nestjs/common';
+import { ActorId } from './actor-id.decorator';
+import { CreateVillageNameDto } from './dto/create-village-name.dto';
+import { CreateVillageDto } from './dto/create-village.dto';
+import { GeocodeVillageQueryDto } from './dto/geocode-village.dto';
+import { QueryVillagesDto } from './dto/query-villages.dto';
+import { UpdateVillageDto } from './dto/update-village.dto';
+import { VillagesService } from './villages.service';
+
+// TODO: add role guards once auth is merged:
+//   GET (all)                         -> public
+//   POST / PATCH, names, geocode      -> EDITOR, ADMIN
+//   DELETE village                    -> ADMIN
+@Controller('villages')
+export class VillagesController {
+  constructor(private readonly villagesService: VillagesService) {}
+
+  @Get()
+  findAll(@Query() query: QueryVillagesDto) {
+    return this.villagesService.findAll(query);
+  }
+
+  @Get(':id')
+  findOne(@Param('id', ParseUUIDPipe) id: string) {
+    return this.villagesService.findOne(id);
+  }
+
+  @Post()
+  create(@Body() dto: CreateVillageDto, @ActorId() actorId: string) {
+    return this.villagesService.create(dto, actorId);
+  }
+
+  @Patch(':id')
+  update(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateVillageDto,
+    @ActorId() actorId: string,
+  ) {
+    return this.villagesService.update(id, dto, actorId);
+  }
+
+  @Delete(':id')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  remove(@Param('id', ParseUUIDPipe) id: string, @ActorId() actorId: string) {
+    return this.villagesService.remove(id, actorId);
+  }
+
+  @Post(':id/geocode')
+  geocode(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: GeocodeVillageQueryDto,
+    @ActorId() actorId: string,
+  ) {
+    return this.villagesService.geocode(id, query.overwrite, actorId);
+  }
+
+  @Get(':id/names')
+  listNames(@Param('id', ParseUUIDPipe) id: string) {
+    return this.villagesService.listNames(id);
+  }
+
+  @Post(':id/names')
+  addName(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: CreateVillageNameDto,
+    @ActorId() actorId: string,
+  ) {
+    return this.villagesService.addName(id, dto, actorId);
+  }
+
+  @Delete(':id/names/:nameId')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  removeName(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('nameId', ParseUUIDPipe) nameId: string,
+    @ActorId() actorId: string,
+  ) {
+    return this.villagesService.removeName(id, nameId, actorId);
+  }
+}
