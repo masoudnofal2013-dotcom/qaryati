@@ -1,3 +1,8 @@
+﻿import {
+  PUBLIC_VILLAGE_WHERE,
+  PUBLIC_NEARBY_WHERE,
+} from '../../common/public-content-filters';
+
 import {
   BadRequestException,
   ConflictException,
@@ -16,12 +21,25 @@ const ENTITY_TYPE = 'NearbyPlace';
 export class NearbyPlacesService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async list(villageId: string) {
+  async list(villageId: string, verifiedOnly = false) {
     await this.getVillage(villageId);
     return this.prisma.nearbyPlace.findMany({
-      where: { villageId },
-      include: { relatedVillage: { select: { id: true, nameAr: true, nameEn: true } } },
-      orderBy: [{ distanceKm: { sort: 'asc', nulls: 'last' } }, { nameAr: 'asc' }],
+      where: {
+        villageId,
+        ...(verifiedOnly
+          ? {
+              ...PUBLIC_NEARBY_WHERE,
+              village: { is: PUBLIC_VILLAGE_WHERE },
+            }
+          : {}),
+      },
+      include: {
+        relatedVillage: { select: { id: true, nameAr: true, nameEn: true } },
+      },
+      orderBy: [
+        { distanceKm: { sort: 'asc', nulls: 'last' } },
+        { nameAr: 'asc' },
+      ],
     });
   }
 
@@ -45,13 +63,19 @@ export class NearbyPlacesService {
       }
       nameAr ??= related.nameAr;
       nameEn ??= related.nameEn ?? undefined;
-      if (distance === undefined && hasCoordinates(village) && hasCoordinates(related)) {
+      if (
+        distance === undefined &&
+        hasCoordinates(village) &&
+        hasCoordinates(related)
+      ) {
         distance = distanceKm(village, related);
       }
     }
 
     if (!nameAr) {
-      throw new BadRequestException('nameAr is required when relatedVillageId is not given');
+      throw new BadRequestException(
+        'nameAr is required when relatedVillageId is not given',
+      );
     }
 
     return this.prisma.$transaction(async (tx) => {
@@ -77,9 +101,13 @@ export class NearbyPlacesService {
   }
 
   async remove(villageId: string, nearbyId: string, actorId: string) {
-    const place = await this.prisma.nearbyPlace.findFirst({ where: { id: nearbyId, villageId } });
+    const place = await this.prisma.nearbyPlace.findFirst({
+      where: { id: nearbyId, villageId },
+    });
     if (!place) {
-      throw new NotFoundException(`Nearby place ${nearbyId} not found for this village`);
+      throw new NotFoundException(
+        `Nearby place ${nearbyId} not found for this village`,
+      );
     }
     await this.prisma.$transaction(async (tx) => {
       await tx.nearbyPlace.delete({ where: { id: nearbyId } });
@@ -96,7 +124,13 @@ export class NearbyPlacesService {
   private async getVillage(id: string) {
     const village = await this.prisma.village.findUnique({
       where: { id },
-      select: { id: true, nameAr: true, nameEn: true, latitude: true, longitude: true },
+      select: {
+        id: true,
+        nameAr: true,
+        nameEn: true,
+        latitude: true,
+        longitude: true,
+      },
     });
     if (!village) {
       throw new NotFoundException(`Village ${id} not found`);

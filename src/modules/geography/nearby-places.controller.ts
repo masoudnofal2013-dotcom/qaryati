@@ -1,3 +1,13 @@
+﻿import { Req } from '@nestjs/common';
+import { Public } from '../../common/decorators/public.decorator';
+import {
+  canReadUnverified,
+  type ContentRequest,
+} from '../../common/content-access';
+
+import { Roles } from '../../common/decorators/roles.decorator';
+import { Role } from '../../generated/prisma/client';
+
 import {
   Body,
   Controller,
@@ -18,11 +28,19 @@ import { NearbyPlacesService } from './nearby-places.service';
 export class NearbyPlacesController {
   constructor(private readonly nearbyPlacesService: NearbyPlacesService) {}
 
+  @Public()
   @Get()
-  list(@Param('villageId', ParseUUIDPipe) villageId: string) {
-    return this.nearbyPlacesService.list(villageId);
+  list(
+    @Param('villageId', ParseUUIDPipe) villageId: string,
+    @Req() request: ContentRequest,
+  ) {
+    return this.nearbyPlacesService.list(
+      villageId,
+      !canReadUnverified(request.user),
+    );
   }
 
+  @Roles(Role.ADMIN, Role.EDITOR)
   @Post()
   add(
     @Param('villageId', ParseUUIDPipe) villageId: string,
@@ -32,6 +50,7 @@ export class NearbyPlacesController {
     return this.nearbyPlacesService.add(villageId, dto, actorId);
   }
 
+  @Roles(Role.ADMIN)
   @Delete(':nearbyId')
   @HttpCode(HttpStatus.NO_CONTENT)
   remove(

@@ -1,8 +1,9 @@
+﻿import { VerificationStatus } from '../../generated/prisma/client';
 import { Injectable } from '@nestjs/common';
 import { Landmark, Prisma } from '../../generated/prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 
-/** Data access only — no business rules, so the service can be tested with a mock. */
+/** Data access only â€” no business rules, so the service can be tested with a mock. */
 @Injectable()
 export class LandmarksRepository {
   constructor(private readonly prisma: PrismaService) {}
@@ -23,8 +24,18 @@ export class LandmarksRepository {
     ]);
   }
 
-  findById(id: string): Promise<Landmark | null> {
-    return this.prisma.landmark.findUnique({ where: { id } });
+  findById(id: string, verifiedOnly = false): Promise<Landmark | null> {
+    return this.prisma.landmark.findUnique({ where: {
+        id,
+        ...(verifiedOnly ? {
+          status: VerificationStatus.VERIFIED,
+          village: { is: { status: VerificationStatus.VERIFIED } },
+          OR: [
+            { sourceId: null },
+            { source: { is: { status: VerificationStatus.VERIFIED } } },
+          ],
+        } : {}),
+      } });
   }
 
   create(data: Prisma.LandmarkUncheckedCreateInput): Promise<Landmark> {
@@ -39,3 +50,4 @@ export class LandmarksRepository {
     return this.prisma.landmark.delete({ where: { id } });
   }
 }
+

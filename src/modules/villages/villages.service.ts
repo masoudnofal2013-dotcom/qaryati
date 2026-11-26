@@ -1,3 +1,11 @@
+﻿import { VerificationStatus } from '../../generated/prisma/client';
+import {
+  PUBLIC_VILLAGE_WHERE,
+  PUBLIC_REQUIRED_SOURCE_WHERE,
+  PUBLIC_OPTIONAL_SOURCE_WHERE,
+  PUBLIC_NEARBY_WHERE,
+} from '../../common/public-content-filters';
+
 import {
   BadRequestException,
   ConflictException,
@@ -9,7 +17,10 @@ import {
 import { AuditAction, Prisma } from '../../generated/prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { GeocodingService } from '../geography/geocoding/geocoding.service';
-import { ExternalServiceError, GeocodeResult } from '../geography/geocoding/geocoding.types';
+import {
+  ExternalServiceError,
+  GeocodeResult,
+} from '../geography/geocoding/geocoding.types';
 import { CreateVillageNameDto } from './dto/create-village-name.dto';
 import { CreateVillageDto } from './dto/create-village.dto';
 import { QueryVillagesDto, VillageSortField } from './dto/query-villages.dto';
@@ -18,7 +29,9 @@ import { writeAudit } from './write-audit';
 
 const LIST_INCLUDE = {
   governorate: { select: { id: true, nameAr: true, nameEn: true } },
-  localAuthority: { select: { id: true, nameAr: true, nameEn: true, type: true } },
+  localAuthority: {
+    select: { id: true, nameAr: true, nameEn: true, type: true },
+  },
 } satisfies Prisma.VillageInclude;
 
 const DETAIL_INCLUDE = {
@@ -26,7 +39,9 @@ const DETAIL_INCLUDE = {
   historySource: { select: { id: true, title: true, type: true } },
   names: { orderBy: [{ type: 'asc' }, { name: 'asc' }] },
   nearbyPlaces: {
-    include: { relatedVillage: { select: { id: true, nameAr: true, nameEn: true } } },
+    include: {
+      relatedVillage: { select: { id: true, nameAr: true, nameEn: true } },
+    },
   },
   _count: {
     select: {
@@ -41,6 +56,28 @@ const DETAIL_INCLUDE = {
 } satisfies Prisma.VillageInclude;
 
 // Whitelisted ORDER BY columns for the raw SQL search (never interpolate user input here).
+const PUBLIC_DETAIL_INCLUDE = {
+  ...DETAIL_INCLUDE,
+  names: {
+    ...DETAIL_INCLUDE.names,
+    where: PUBLIC_OPTIONAL_SOURCE_WHERE,
+  },
+  nearbyPlaces: {
+    ...DETAIL_INCLUDE.nearbyPlaces,
+    where: PUBLIC_NEARBY_WHERE,
+  },
+  _count: {
+    select: {
+      populationRecords: { where: PUBLIC_REQUIRED_SOURCE_WHERE },
+      historicalEvents: { where: PUBLIC_REQUIRED_SOURCE_WHERE },
+      landmarks: { where: PUBLIC_OPTIONAL_SOURCE_WHERE },
+      heritageItems: { where: PUBLIC_OPTIONAL_SOURCE_WHERE },
+      economicActivities: { where: PUBLIC_OPTIONAL_SOURCE_WHERE },
+      publicFacilities: { where: PUBLIC_OPTIONAL_SOURCE_WHERE },
+    },
+  },
+} satisfies Prisma.VillageInclude;
+
 const SORT_COLUMNS: Record<VillageSortField, Prisma.Sql> = {
   nameAr: Prisma.sql`v."nameAr"`,
   nameEn: Prisma.sql`v."nameEn"`,
@@ -54,10 +91,13 @@ export class VillagesService {
     private readonly geocoding: GeocodingService,
   ) {}
 
-  async findAll(query: QueryVillagesDto) {
+  async findAll(query: QueryVillagesDto, verifiedOnly = false) {
+    if (verifiedOnly) {
+      query = { ...query, status: VerificationStatus.VERIFIED };
+    }
     const { data, total } = query.search
-      ? await this.searchByAnyName(query, query.search)
-      : await this.listWithFilters(query);
+      ? await this.searchByAnyName(query, query.search, verifiedOnly)
+      : await this.listWithFilters(query, verifiedOnly);
 
     return {
       data,
@@ -70,8 +110,14 @@ export class VillagesService {
     };
   }
 
-  async findOne(id: string) {
-    const village = await this.prisma.village.findUnique({ where: { id }, include: DETAIL_INCLUDE });
+  async findOne(id: string, verifiedOnly = false) {
+    const village = await this.prisma.village.findUnique({
+      where: {
+        id,
+        ...(verifiedOnly ? PUBLIC_VILLAGE_WHERE : {}),
+      },
+      include: verifiedOnly ? PUBLIC_DETAIL_INCLUDE : DETAIL_INCLUDE,
+    });
     if (!village) {
       throw new NotFoundException(`Village ${id} not found`);
     }
@@ -86,7 +132,10 @@ export class VillagesService {
     }
 
     return this.prisma.$transaction(async (tx) => {
-      const village = await tx.village.create({ data: dto, include: LIST_INCLUDE });
+      const village = await tx.village.create({
+        data: dto,
+        include: LIST_INCLUDE,
+      });
       await writeAudit(tx, {
         actorId,
         action: AuditAction.CREATE,
@@ -104,7 +153,9 @@ export class VillagesService {
     // Validate the values the village will have after the update, not only the changed ones.
     const governorateId = dto.governorateId ?? existing.governorateId;
     const localAuthorityId =
-      dto.localAuthorityId !== undefined ? dto.localAuthorityId : existing.localAuthorityId;
+      dto.localAuthorityId !== undefined
+        ? dto.localAuthorityId
+        : existing.localAuthorityId;
     await this.validateAdministration(governorateId, localAuthorityId);
     assertCoordinatePair(
       dto.latitude !== undefined ? dto.latitude : existing.latitude,
@@ -115,7 +166,11 @@ export class VillagesService {
     }
 
     return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.village.update({ where: { id }, data: dto, include: LIST_INCLUDE });
+      const updated = await tx.village.update({
+        where: { id },
+        data: dto,
+        include: LIST_INCLUDE,
+      });
       await writeAudit(tx, {
         actorId,
         action: AuditAction.UPDATE,
@@ -142,7 +197,10 @@ export class VillagesService {
         });
       });
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2003'
+      ) {
         throw new ConflictException(
           'This village still has related records (names, population, history...) and cannot be deleted',
         );
@@ -165,13 +223,16 @@ export class VillagesService {
       throw new NotFoundException(`Village ${id} not found`);
     }
     if (village.latitude !== null && village.longitude !== null && !overwrite) {
-      throw new ConflictException('Village already has coordinates; use overwrite=true to replace them');
+      throw new ConflictException(
+        'Village already has coordinates; use overwrite=true to replace them',
+      );
     }
 
     // OpenStreetMap often files villages under areas that are not the governorate name
     // (e.g. "Area B, West Bank"), so "name, governorate" can miss. Try from the most
     // specific query to the least specific and stop at the first match.
-    const governorateName = village.governorate.nameEn ?? village.governorate.nameAr;
+    const governorateName =
+      village.governorate.nameEn ?? village.governorate.nameAr;
     const candidates = [
       ...new Set(
         [
@@ -192,12 +253,16 @@ export class VillagesService {
       }
     } catch (error) {
       if (error instanceof ExternalServiceError) {
-        throw new ServiceUnavailableException('Geocoding service is temporarily unavailable, try again later');
+        throw new ServiceUnavailableException(
+          'Geocoding service is temporarily unavailable, try again later',
+        );
       }
       throw error;
     }
     if (!result) {
-      throw new NotFoundException(`No location found (tried: ${candidates.join(' | ')})`);
+      throw new NotFoundException(
+        `No location found (tried: ${candidates.join(' | ')})`,
+      );
     }
     const found = result;
 
@@ -213,7 +278,11 @@ export class VillagesService {
         entityType: 'Village',
         entityId: id,
         before: { latitude: village.latitude, longitude: village.longitude },
-        after: { latitude: found.latitude, longitude: found.longitude, geocodedFrom: found.displayName },
+        after: {
+          latitude: found.latitude,
+          longitude: found.longitude,
+          geocodedFrom: found.displayName,
+        },
       });
       return { village: updated, geocoding: found };
     });
@@ -221,10 +290,18 @@ export class VillagesService {
 
   // ---------- alternative / historical names ----------
 
-  async listNames(villageId: string) {
+  async listNames(villageId: string, verifiedOnly = false) {
     await this.getVillageOrThrow(villageId);
     return this.prisma.villageName.findMany({
-      where: { villageId },
+      where: {
+        villageId,
+        ...(verifiedOnly
+          ? {
+              ...PUBLIC_OPTIONAL_SOURCE_WHERE,
+              village: { is: PUBLIC_VILLAGE_WHERE },
+            }
+          : {}),
+      },
       include: { source: { select: { id: true, title: true } } },
       orderBy: [{ type: 'asc' }, { name: 'asc' }],
     });
@@ -236,11 +313,17 @@ export class VillagesService {
       await this.ensureSourceExists(dto.sourceId);
     }
     const duplicate = await this.prisma.villageName.findFirst({
-      where: { villageId, type: dto.type, name: { equals: dto.name, mode: 'insensitive' } },
+      where: {
+        villageId,
+        type: dto.type,
+        name: { equals: dto.name, mode: 'insensitive' },
+      },
       select: { id: true },
     });
     if (duplicate) {
-      throw new ConflictException('This name is already recorded for the village');
+      throw new ConflictException(
+        'This name is already recorded for the village',
+      );
     }
 
     return this.prisma.$transaction(async (tx) => {
@@ -257,7 +340,9 @@ export class VillagesService {
   }
 
   async removeName(villageId: string, nameId: string, actorId: string) {
-    const name = await this.prisma.villageName.findFirst({ where: { id: nameId, villageId } });
+    const name = await this.prisma.villageName.findFirst({
+      where: { id: nameId, villageId },
+    });
     if (!name) {
       throw new NotFoundException(`Name ${nameId} not found for this village`);
     }
@@ -275,24 +360,42 @@ export class VillagesService {
 
   // ---------- helpers ----------
 
-  private async listWithFilters(query: QueryVillagesDto) {
-    const where: Prisma.VillageWhereInput = {
-      governorateId: query.governorateId,
-      localAuthorityId: query.localAuthorityId,
-      status: query.status,
-    };
-    const [data, total] = await this.prisma.$transaction([
-      this.prisma.village.findMany({
-        where,
-        include: LIST_INCLUDE,
-        orderBy: [{ [query.sortBy]: { sort: query.order, nulls: 'last' } }, { id: 'asc' }],
-        skip: (query.page - 1) * query.limit,
-        take: query.limit,
-      }),
-      this.prisma.village.count({ where }),
-    ]);
-    return { data, total };
-  }
+  private async listWithFilters(
+  query: QueryVillagesDto,
+  verifiedOnly = false,
+) {
+  const where: Prisma.VillageWhereInput = {
+    governorateId: query.governorateId,
+    localAuthorityId: query.localAuthorityId,
+    status: query.status,
+    ...(verifiedOnly ? PUBLIC_VILLAGE_WHERE : {}),
+  };
+
+  const orderBy: Prisma.VillageOrderByWithRelationInput =
+    query.sortBy === 'nameEn'
+      ? {
+          nameEn: {
+            sort: query.order,
+            nulls: 'last',
+          },
+        }
+      : {
+          [query.sortBy]: query.order,
+        };
+
+  const [data, total] = await this.prisma.$transaction([
+    this.prisma.village.findMany({
+      where,
+      include: LIST_INCLUDE,
+      orderBy: [orderBy, { id: 'asc' }],
+      skip: (query.page - 1) * query.limit,
+      take: query.limit,
+    }),
+    this.prisma.village.count({ where }),
+  ]);
+
+  return { data, total };
+}
 
   /**
    * Raw SQL search across the Arabic name, English name and every alternative or
@@ -301,7 +404,11 @@ export class VillagesService {
    * names" together with a window COUNT for the total in a single round trip.
    * Values are passed as parameters (tagged template), so the query is safe from SQL injection.
    */
-  private async searchByAnyName(query: QueryVillagesDto, search: string) {
+  private async searchByAnyName(
+    query: QueryVillagesDto,
+    search: string,
+    verifiedOnly = false,
+  ) {
     const pattern = `%${search.replace(/[\\%_]/g, '\\$&')}%`;
     const conditions: Prisma.Sql[] = [
       Prisma.sql`(
@@ -310,19 +417,54 @@ export class VillagesService {
         OR EXISTS (
           SELECT 1 FROM "VillageName" n
           WHERE n."villageId" = v."id" AND n."name" ILIKE ${pattern}
+          ${
+            verifiedOnly
+              ? Prisma.sql`
+            AND n."status" = 'VERIFIED'
+            AND (
+              n."sourceId" IS NULL
+              OR EXISTS (
+                SELECT 1 FROM "Source" ns
+                WHERE ns."id" = n."sourceId"
+                  AND ns."status" = 'VERIFIED'
+              )
+            )
+          `
+              : Prisma.empty
+          }
         )
       )`,
     ];
     if (query.governorateId) {
-      conditions.push(Prisma.sql`v."governorateId" = ${query.governorateId}::uuid`);
+      conditions.push(
+        Prisma.sql`v."governorateId" = ${query.governorateId}::uuid`,
+      );
     }
     if (query.localAuthorityId) {
-      conditions.push(Prisma.sql`v."localAuthorityId" = ${query.localAuthorityId}::uuid`);
+      conditions.push(
+        Prisma.sql`v."localAuthorityId" = ${query.localAuthorityId}::uuid`,
+      );
     }
     if (query.status) {
-      conditions.push(Prisma.sql`v."status" = ${query.status}::"VerificationStatus"`);
+      conditions.push(
+        Prisma.sql`v."status" = ${query.status}::"VerificationStatus"`,
+      );
     }
-    const direction = query.order === 'desc' ? Prisma.sql`DESC` : Prisma.sql`ASC`;
+    if (verifiedOnly) {
+      conditions.push(Prisma.sql`
+        (
+          v."historySourceId" IS NULL
+          OR EXISTS (
+            SELECT 1 FROM "Source" hs
+            WHERE hs."id" = v."historySourceId"
+              AND hs."status" = 'VERIFIED'
+          )
+        )
+      `);
+    }
+
+    const direction =
+      query.order === 'desc' ? Prisma.sql`DESC` : Prisma.sql`ASC`;
 
     const rows = await this.prisma.$queryRaw<{ id: string; total: number }[]>`
       SELECT v."id", COUNT(*) OVER()::int AS "total"
@@ -337,7 +479,10 @@ export class VillagesService {
 
     const ids = rows.map((row) => row.id);
     const villages = await this.prisma.village.findMany({
-      where: { id: { in: ids } },
+      where: {
+        id: { in: ids },
+        ...(verifiedOnly ? PUBLIC_VILLAGE_WHERE : {}),
+      },
       include: LIST_INCLUDE,
     });
     // findMany does not keep the SQL order, so restore it.
@@ -354,7 +499,10 @@ export class VillagesService {
     return village;
   }
 
-  private async validateAdministration(governorateId: string, localAuthorityId?: string | null) {
+  private async validateAdministration(
+    governorateId: string,
+    localAuthorityId?: string | null,
+  ) {
     const governorate = await this.prisma.governorate.findUnique({
       where: { id: governorateId },
       select: { id: true },
@@ -370,25 +518,37 @@ export class VillagesService {
       select: { governorateId: true },
     });
     if (!authority) {
-      throw new NotFoundException(`Local authority ${localAuthorityId} not found`);
+      throw new NotFoundException(
+        `Local authority ${localAuthorityId} not found`,
+      );
     }
     if (authority.governorateId !== governorateId) {
-      throw new UnprocessableEntityException('Local authority does not belong to the selected governorate');
+      throw new UnprocessableEntityException(
+        'Local authority does not belong to the selected governorate',
+      );
     }
   }
 
   private async ensureSourceExists(sourceId: string) {
-    const source = await this.prisma.source.findUnique({ where: { id: sourceId }, select: { id: true } });
+    const source = await this.prisma.source.findUnique({
+      where: { id: sourceId },
+      select: { id: true },
+    });
     if (!source) {
       throw new NotFoundException(`Source ${sourceId} not found`);
     }
   }
 }
 
-function assertCoordinatePair(latitude?: number | null, longitude?: number | null) {
+function assertCoordinatePair(
+  latitude?: number | null,
+  longitude?: number | null,
+) {
   const hasLat = latitude !== undefined && latitude !== null;
   const hasLon = longitude !== undefined && longitude !== null;
   if (hasLat !== hasLon) {
-    throw new BadRequestException('latitude and longitude must be provided together');
+    throw new BadRequestException(
+      'latitude and longitude must be provided together',
+    );
   }
 }

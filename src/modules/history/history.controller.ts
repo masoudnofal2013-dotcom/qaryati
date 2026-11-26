@@ -1,3 +1,10 @@
+﻿import { Req } from '@nestjs/common';
+import { Public } from '../../common/decorators/public.decorator';
+import { canReadUnverified, type ContentRequest } from '../../common/content-access';
+
+import { Roles } from '../../common/decorators/roles.decorator';
+import { Role } from '../../generated/prisma/client';
+
 import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
 // TODO: replace with the shared current-user decorator from the auth module.
 import { ActorId } from '../population/actor-id.decorator';
@@ -20,6 +27,7 @@ import { HistoryService } from './history.service';
 export class HistoryController {
   constructor(private readonly historyService: HistoryService) {}
 
+  @Roles(Role.ADMIN, Role.EDITOR, Role.CONTRIBUTOR)
   @Post('villages/:villageId/events')
   create(
     @Param('villageId', ParseUUIDPipe) villageId: string,
@@ -29,19 +37,23 @@ export class HistoryController {
     return this.historyService.create(villageId, dto, actorId);
   }
 
+  @Public()
   @Get('villages/:villageId/events')
   getTimeline(
     @Param('villageId', ParseUUIDPipe) villageId: string,
     @Query() query: QueryHistoricalEventsDto,
+    @Req() request: ContentRequest,
   ) {
-    return this.historyService.getTimeline(villageId, query);
+    return this.historyService.getTimeline(villageId, query, !canReadUnverified(request.user));
   }
 
+  @Public()
   @Get('events/:id')
-  findOne(@Param('id', ParseUUIDPipe) id: string) {
-    return this.historyService.findOne(id);
+  findOne(@Param('id', ParseUUIDPipe) id: string, @Req() request: ContentRequest) {
+    return this.historyService.findOne(id, !canReadUnverified(request.user));
   }
 
+  @Roles(Role.ADMIN, Role.EDITOR)
   @Patch('events/:id')
   update(
     @Param('id', ParseUUIDPipe) id: string,
@@ -51,6 +63,7 @@ export class HistoryController {
     return this.historyService.update(id, dto, actorId);
   }
 
+  @Roles(Role.ADMIN, Role.EDITOR)
   @Patch('events/:id/verify')
   verify(
     @Param('id', ParseUUIDPipe) id: string,
@@ -60,6 +73,7 @@ export class HistoryController {
     return this.historyService.verify(id, reviewerId, dto.note);
   }
 
+  @Roles(Role.ADMIN, Role.EDITOR)
   @Patch('events/:id/reject')
   reject(
     @Param('id', ParseUUIDPipe) id: string,
@@ -69,3 +83,7 @@ export class HistoryController {
     return this.historyService.reject(id, reviewerId, dto.note);
   }
 }
+
+
+
+

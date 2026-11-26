@@ -5,7 +5,7 @@ export class CreatePopulationRecordDto {
   sourceId!: string;
 
   @IsInt()
-  @Min(0)
+  @Min(1)
   @Max(5_000_000)
   population!: number;
 

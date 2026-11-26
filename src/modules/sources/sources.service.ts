@@ -1,6 +1,18 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { Prisma } from '../../generated/prisma/client';
+import {
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+
+import {
+  AuditAction,
+  Prisma,
+  VerificationStatus,
+} from '../../generated/prisma/client';
+
 import { PrismaService } from '../../database/prisma.service';
+import { writeAudit } from '../audit/audit.service';
+
 import { CreateSourceDto } from './dto/create-source.dto';
 import { QuerySourcesDto } from './dto/query-sources.dto';
 import { UpdateSourceDto } from './dto/update-source.dto';
@@ -9,9 +21,25 @@ import { UpdateSourceDto } from './dto/update-source.dto';
 export class SourcesService {
   constructor(private readonly prisma: PrismaService) {}
 
-  create(dto: CreateSourceDto) {
-    // New sources always start as PENDING until an editor verifies them.
-    return this.prisma.source.create({ data: dto });
+  async create(dto: CreateSourceDto, actorId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const source = await tx.source.create({
+        data: {
+          ...dto,
+          status: VerificationStatus.PENDING,
+        },
+      });
+
+      await writeAudit(tx, {
+        actorId,
+        action: AuditAction.CREATE,
+        entityType: 'Source',
+        entityId: source.id,
+        after: source,
+      });
+
+      return source;
+    });
   }
 
   async findAll(query: QuerySourcesDto) {
@@ -20,8 +48,18 @@ export class SourcesService {
       status: query.status,
       ...(query.search && {
         OR: [
-          { title: { contains: query.search, mode: 'insensitive' } },
-          { author: { contains: query.search, mode: 'insensitive' } },
+          {
+            title: {
+              contains: query.search,
+              mode: 'insensitive',
+            },
+          },
+          {
+            author: {
+              contains: query.search,
+              mode: 'insensitive',
+            },
+          },
         ],
       }),
     };
@@ -47,30 +85,158 @@ export class SourcesService {
     };
   }
 
-  async findOne(id: string) {
-    const source = await this.prisma.source.findUnique({ where: { id } });
-    if (!source) {
+  async findOne(id: string, verifiedOnly = false) {
+    const source = await this.prisma.source.findUnique({
+      where: { id },
+    });
+
+    if (
+      !source ||
+      (verifiedOnly && source.status !== VerificationStatus.VERIFIED)
+    ) {
       throw new NotFoundException(`Source ${id} not found`);
     }
+
     return source;
   }
 
-  async update(id: string, dto: UpdateSourceDto) {
-    await this.findOne(id);
-    return this.prisma.source.update({ where: { id }, data: dto });
+  async update(id: string, dto: UpdateSourceDto, actorId: string) {
+    return this.runTransaction(async (tx) => {
+      const before = await this.getSource(tx, id);
+
+      const after = await tx.source.update({
+        where: { id },
+        data: {
+          ...dto,
+          status: VerificationStatus.PENDING,
+        },
+      });
+
+      await writeAudit(tx, {
+        actorId,
+        action: AuditAction.UPDATE,
+        entityType: 'Source',
+        entityId: id,
+        before,
+        after,
+      });
+
+      return after;
+    });
   }
 
-  async remove(id: string) {
-    await this.findOne(id);
+  async remove(id: string, actorId: string) {
     try {
-      await this.prisma.source.delete({ where: { id } });
+      await this.runTransaction(async (tx) => {
+        const before = await this.getSource(tx, id);
+
+        await tx.source.delete({
+          where: { id },
+        });
+
+        await writeAudit(tx, {
+          actorId,
+          action: AuditAction.DELETE,
+          entityType: 'Source',
+          entityId: id,
+          before,
+        });
+      });
     } catch (error) {
-      // P2003 = foreign key violation: the source is still cited by other records.
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2003'
+      ) {
         throw new ConflictException(
           'This source is referenced by existing records and cannot be deleted',
         );
       }
+
+      throw error;
+    }
+  }
+
+  verify(id: string, actorId: string, note?: string) {
+    return this.review(id, actorId, VerificationStatus.VERIFIED, note);
+  }
+
+  reject(id: string, actorId: string, note: string) {
+    return this.review(id, actorId, VerificationStatus.REJECTED, note);
+  }
+
+  private async review(
+    id: string,
+    actorId: string,
+    status: VerificationStatus,
+    note?: string,
+  ) {
+    return this.runTransaction(async (tx) => {
+      const before = await this.getSource(tx, id);
+
+      const { count } = await tx.source.updateMany({
+        where: {
+          id,
+          status: VerificationStatus.PENDING,
+        },
+        data: { status },
+      });
+
+      if (count === 0) {
+        throw new ConflictException('Only pending sources can be reviewed');
+      }
+
+      const after = await tx.source.findUniqueOrThrow({
+        where: { id },
+      });
+
+      await writeAudit(tx, {
+        actorId,
+        action:
+          status === VerificationStatus.VERIFIED
+            ? AuditAction.VERIFY
+            : AuditAction.REJECT,
+        entityType: 'Source',
+        entityId: id,
+        before,
+        after: {
+          ...after,
+          reviewNote: note,
+        },
+      });
+
+      return after;
+    });
+  }
+
+  private async getSource(tx: Prisma.TransactionClient, id: string) {
+    const source = await tx.source.findUnique({
+      where: { id },
+    });
+
+    if (!source) {
+      throw new NotFoundException(`Source ${id} not found`);
+    }
+
+    return source;
+  }
+
+  private async runTransaction<T>(
+    callback: (tx: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await this.prisma.$transaction(callback, {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2034'
+      ) {
+        throw new ConflictException(
+          'Concurrent update detected. Please retry.',
+        );
+      }
+
       throw error;
     }
   }

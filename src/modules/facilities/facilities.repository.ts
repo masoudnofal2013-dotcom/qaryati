@@ -1,8 +1,9 @@
+﻿import { VerificationStatus } from '../../generated/prisma/client';
 import { Injectable } from '@nestjs/common';
 import { PublicFacility, Prisma } from '../../generated/prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 
-/** Data access only — no business rules, so the service can be tested with a mock. */
+/** Data access only â€” no business rules, so the service can be tested with a mock. */
 @Injectable()
 export class FacilitiesRepository {
   constructor(private readonly prisma: PrismaService) {}
@@ -23,8 +24,18 @@ export class FacilitiesRepository {
     ]);
   }
 
-  findById(id: string): Promise<PublicFacility | null> {
-    return this.prisma.publicFacility.findUnique({ where: { id } });
+  findById(id: string, verifiedOnly = false): Promise<PublicFacility | null> {
+    return this.prisma.publicFacility.findUnique({ where: {
+        id,
+        ...(verifiedOnly ? {
+          status: VerificationStatus.VERIFIED,
+          village: { is: { status: VerificationStatus.VERIFIED } },
+          OR: [
+            { sourceId: null },
+            { source: { is: { status: VerificationStatus.VERIFIED } } },
+          ],
+        } : {}),
+      } });
   }
 
   create(data: Prisma.PublicFacilityUncheckedCreateInput): Promise<PublicFacility> {
@@ -39,3 +50,4 @@ export class FacilitiesRepository {
     return this.prisma.publicFacility.delete({ where: { id } });
   }
 }
+

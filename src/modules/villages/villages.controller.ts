@@ -1,3 +1,13 @@
+﻿import { Req } from '@nestjs/common';
+import { Public } from '../../common/decorators/public.decorator';
+import {
+  canReadUnverified,
+  type ContentRequest,
+} from '../../common/content-access';
+
+import { Roles } from '../../common/decorators/roles.decorator';
+import { Role } from '../../generated/prisma/client';
+
 import {
   Body,
   Controller,
@@ -27,21 +37,31 @@ import { VillagesService } from './villages.service';
 export class VillagesController {
   constructor(private readonly villagesService: VillagesService) {}
 
+  @Public()
   @Get()
-  findAll(@Query() query: QueryVillagesDto) {
-    return this.villagesService.findAll(query);
+  findAll(@Query() query: QueryVillagesDto, @Req() request: ContentRequest) {
+    return this.villagesService.findAll(
+      query,
+      !canReadUnverified(request.user),
+    );
   }
 
+  @Public()
   @Get(':id')
-  findOne(@Param('id', ParseUUIDPipe) id: string) {
-    return this.villagesService.findOne(id);
+  findOne(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() request: ContentRequest,
+  ) {
+    return this.villagesService.findOne(id, !canReadUnverified(request.user));
   }
 
+  @Roles(Role.ADMIN, Role.EDITOR)
   @Post()
   create(@Body() dto: CreateVillageDto, @ActorId() actorId: string) {
     return this.villagesService.create(dto, actorId);
   }
 
+  @Roles(Role.ADMIN, Role.EDITOR)
   @Patch(':id')
   update(
     @Param('id', ParseUUIDPipe) id: string,
@@ -51,12 +71,14 @@ export class VillagesController {
     return this.villagesService.update(id, dto, actorId);
   }
 
+  @Roles(Role.ADMIN)
   @Delete(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
   remove(@Param('id', ParseUUIDPipe) id: string, @ActorId() actorId: string) {
     return this.villagesService.remove(id, actorId);
   }
 
+  @Roles(Role.ADMIN, Role.EDITOR)
   @Post(':id/geocode')
   geocode(
     @Param('id', ParseUUIDPipe) id: string,
@@ -66,11 +88,16 @@ export class VillagesController {
     return this.villagesService.geocode(id, query.overwrite, actorId);
   }
 
+  @Public()
   @Get(':id/names')
-  listNames(@Param('id', ParseUUIDPipe) id: string) {
-    return this.villagesService.listNames(id);
+  listNames(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() request: ContentRequest,
+  ) {
+    return this.villagesService.listNames(id, !canReadUnverified(request.user));
   }
 
+  @Roles(Role.ADMIN, Role.EDITOR)
   @Post(':id/names')
   addName(
     @Param('id', ParseUUIDPipe) id: string,
@@ -80,6 +107,7 @@ export class VillagesController {
     return this.villagesService.addName(id, dto, actorId);
   }
 
+  @Roles(Role.ADMIN)
   @Delete(':id/names/:nameId')
   @HttpCode(HttpStatus.NO_CONTENT)
   removeName(

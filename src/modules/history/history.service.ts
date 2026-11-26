@@ -1,3 +1,4 @@
+﻿import { writeAudit } from '../audit/audit.service';
 import {
   BadRequestException,
   ConflictException,
@@ -5,7 +6,11 @@ import {
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { AuditAction, Prisma, VerificationStatus } from '../../generated/prisma/client';
+import {
+  AuditAction,
+  Prisma,
+  VerificationStatus,
+} from '../../generated/prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { CreateHistoricalEventDto } from './dto/create-historical-event.dto';
 import { QueryHistoricalEventsDto } from './dto/query-historical-events.dto';
@@ -14,14 +19,20 @@ import { UpdateHistoricalEventDto } from './dto/update-historical-event.dto';
 const ENTITY_TYPE = 'HistoricalEvent';
 
 const EVENT_INCLUDE = {
-  source: { select: { id: true, title: true, type: true, year: true, status: true } },
+  source: {
+    select: { id: true, title: true, type: true, year: true, status: true },
+  },
 } satisfies Prisma.HistoricalEventInclude;
 
 @Injectable()
 export class HistoryService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async create(villageId: string, dto: CreateHistoricalEventDto, actorId: string) {
+  async create(
+    villageId: string,
+    dto: CreateHistoricalEventDto,
+    actorId: string,
+  ) {
     await this.ensureVillageExists(villageId);
     await this.ensureSourceUsable(dto.sourceId);
     const data = { ...dto, ...this.resolveDating(dto.year, dto.date) };
@@ -31,18 +42,35 @@ export class HistoryService {
         data: { ...data, villageId },
         include: EVENT_INCLUDE,
       });
-      await this.writeAudit(tx, actorId, AuditAction.CREATE, event.id, null, event);
+      await this.writeAudit(
+        tx,
+        actorId,
+        AuditAction.CREATE,
+        event.id,
+        null,
+        event,
+      );
       return event;
     });
   }
 
   /** Timeline of a village, oldest first. Undated events are listed last. */
-  async getTimeline(villageId: string, query: QueryHistoricalEventsDto) {
+  async getTimeline(
+    villageId: string,
+    query: QueryHistoricalEventsDto,
+    verifiedOnly = false,
+  ) {
     await this.ensureVillageExists(villageId);
 
     const where: Prisma.HistoricalEventWhereInput = {
       villageId,
-      status: query.status,
+      status: verifiedOnly ? VerificationStatus.VERIFIED : query.status,
+      ...(verifiedOnly
+        ? {
+            village: { is: { status: VerificationStatus.VERIFIED } },
+            source: { is: { status: VerificationStatus.VERIFIED } },
+          }
+        : {}),
       ...((query.fromYear !== undefined || query.toYear !== undefined) && {
         year: { gte: query.fromYear, lte: query.toYear },
       }),
@@ -74,9 +102,18 @@ export class HistoryService {
     };
   }
 
-  async findOne(id: string) {
+  async findOne(id: string, verifiedOnly = false) {
     const event = await this.prisma.historicalEvent.findUnique({
-      where: { id },
+      where: {
+        id,
+        ...(verifiedOnly
+          ? {
+              status: VerificationStatus.VERIFIED,
+              village: { is: { status: VerificationStatus.VERIFIED } },
+              source: { is: { status: VerificationStatus.VERIFIED } },
+            }
+          : {}),
+      },
       include: EVENT_INCLUDE,
     });
     if (!event) {
@@ -105,7 +142,14 @@ export class HistoryService {
         data,
         include: EVENT_INCLUDE,
       });
-      await this.writeAudit(tx, actorId, AuditAction.UPDATE, id, existing, updated);
+      await this.writeAudit(
+        tx,
+        actorId,
+        AuditAction.UPDATE,
+        id,
+        existing,
+        updated,
+      );
       return updated;
     });
   }
@@ -134,7 +178,9 @@ export class HistoryService {
     }
     const dateYear = parsed.getUTCFullYear();
     if (year !== undefined && year !== dateYear) {
-      throw new BadRequestException(`year (${year}) does not match date (${date})`);
+      throw new BadRequestException(
+        `year (${year}) does not match date (${date})`,
+      );
     }
     return { year: dateYear, date: parsed };
   }
@@ -160,9 +206,14 @@ export class HistoryService {
         include: EVENT_INCLUDE,
       });
       const action =
-        status === VerificationStatus.VERIFIED ? AuditAction.VERIFY : AuditAction.REJECT;
+        status === VerificationStatus.VERIFIED
+          ? AuditAction.VERIFY
+          : AuditAction.REJECT;
       // HistoricalEvent has no review columns, so the reviewer's note is kept in the audit log.
-      await this.writeAudit(tx, reviewerId, action, id, existing, { ...updated, reviewNote: note });
+      await this.writeAudit(tx, reviewerId, action, id, existing, {
+        ...updated,
+        reviewNote: note,
+      });
       return updated;
     });
   }
@@ -186,7 +237,9 @@ export class HistoryService {
       throw new NotFoundException(`Source ${sourceId} not found`);
     }
     if (source.status === VerificationStatus.REJECTED) {
-      throw new UnprocessableEntityException('A rejected source cannot be cited');
+      throw new UnprocessableEntityException(
+        'A rejected source cannot be cited',
+      );
     }
   }
 
@@ -199,19 +252,13 @@ export class HistoryService {
     before: unknown,
     after: unknown,
   ) {
-    return tx.auditLog.create({
-      data: {
-        actorId,
-        action,
-        entityType: ENTITY_TYPE,
-        entityId,
-        before: before ? toJson(before) : undefined,
-        after: after ? toJson(after) : undefined,
-      },
+    return writeAudit(tx, {
+      actorId,
+      action,
+      entityType: ENTITY_TYPE,
+      entityId,
+      before,
+      after,
     });
   }
-}
-
-function toJson(value: unknown): Prisma.InputJsonValue {
-  return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 }

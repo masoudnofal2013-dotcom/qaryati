@@ -1,10 +1,11 @@
-import 'dotenv/config';
 import {
   Injectable,
   OnModuleInit,
   OnModuleDestroy,
   Logger,
 } from '@nestjs/common';
+
+import { ConfigService } from '@nestjs/config';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../generated/prisma/client';
 
@@ -15,12 +16,9 @@ export class PrismaService
 {
   private readonly logger = new Logger(PrismaService.name);
 
-  constructor() {
-    const connectionString = process.env['DATABASE_URL'];
-
-    if (!connectionString) {
-      throw new Error('DATABASE_URL is not configured');
-    }
+  constructor(configService: ConfigService) {
+    const connectionString =
+      configService.getOrThrow<string>('DATABASE_URL');
 
     const adapter = new PrismaPg({ connectionString });
 
@@ -30,11 +28,13 @@ export class PrismaService
   async onModuleInit() {
     await this.$connect();
     await this.$queryRaw`SELECT 1`;
+
     this.logger.log('PostgreSQL connected successfully');
   }
 
   async onModuleDestroy() {
     await this.$disconnect();
+
     this.logger.log('PostgreSQL disconnected');
   }
 }

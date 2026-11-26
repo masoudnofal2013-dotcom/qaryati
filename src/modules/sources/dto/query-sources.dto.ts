@@ -1,6 +1,18 @@
 import { Type } from 'class-transformer';
-import { IsEnum, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
-import { SourceType, VerificationStatus } from '../../../generated/prisma/client';
+import {
+  IsEnum,
+  IsIn,
+  IsInt,
+  IsOptional,
+  IsString,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
+import {
+  SourceType,
+  VerificationStatus,
+} from '../../../generated/prisma/client';
 
 export const SOURCE_SORT_FIELDS = ['title', 'year', 'createdAt'] as const;
 

@@ -1,3 +1,10 @@
+﻿import { Req } from '@nestjs/common';
+import { Public } from '../../common/decorators/public.decorator';
+import { canReadUnverified, type ContentRequest } from '../../common/content-access';
+
+import { Roles } from '../../common/decorators/roles.decorator';
+import { Role } from '../../generated/prisma/client';
+
 import {
   Body,
   Controller,
@@ -31,29 +38,38 @@ import { FacilitiesService } from './facilities.service';
 export class FacilitiesController {
   constructor(private readonly service: FacilitiesService) {}
 
+  @Public()
   @Get('villages/:villageId/facilities')
-  list(@Param('villageId', ParseUUIDPipe) villageId: string, @Query() query: FacilitiesQueryDto) {
-    return this.service.listForVillage(villageId, query);
+  list(@Param('villageId', ParseUUIDPipe) villageId: string, @Query() query: FacilitiesQueryDto, @Req() request: ContentRequest) {
+    return this.service.listForVillage(villageId, query, !canReadUnverified(request.user));
   }
 
+  @Public()
   @Get('facilities/:id')
-  get(@Param('id', ParseUUIDPipe) id: string) {
-    return this.service.getById(id);
+  get(@Param('id', ParseUUIDPipe) id: string, @Req() request: ContentRequest) {
+    return this.service.getById(id, !canReadUnverified(request.user));
   }
 
+  @Roles(Role.ADMIN, Role.EDITOR, Role.CONTRIBUTOR)
   @Post('villages/:villageId/facilities')
   create(@Param('villageId', ParseUUIDPipe) villageId: string, @Body() dto: CreateFacilitiesDto) {
     return this.service.create(villageId, dto);
   }
 
+  @Roles(Role.ADMIN, Role.EDITOR)
   @Patch('facilities/:id')
   update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateFacilitiesDto) {
     return this.service.update(id, dto);
   }
 
+  @Roles(Role.ADMIN)
   @Delete('facilities/:id')
   @HttpCode(HttpStatus.NO_CONTENT)
   remove(@Param('id', ParseUUIDPipe) id: string) {
     return this.service.remove(id);
   }
 }
+
+
+
+

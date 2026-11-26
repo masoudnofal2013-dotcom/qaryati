@@ -1,3 +1,4 @@
+﻿import { writeAudit } from '../audit/audit.service';
 import {
   ConflictException,
   ForbiddenException,
@@ -5,7 +6,11 @@ import {
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { AuditAction, Prisma, VerificationStatus } from '../../generated/prisma/client';
+import {
+  AuditAction,
+  Prisma,
+  VerificationStatus,
+} from '../../generated/prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { CreatePopulationRecordDto } from './dto/create-population-record.dto';
 import { QueryPopulationDto } from './dto/query-population.dto';
@@ -14,7 +19,9 @@ import { UpdatePopulationRecordDto } from './dto/update-population-record.dto';
 const ENTITY_TYPE = 'PopulationRecord';
 
 const RECORD_INCLUDE = {
-  source: { select: { id: true, title: true, type: true, year: true, status: true } },
+  source: {
+    select: { id: true, title: true, type: true, year: true, status: true },
+  },
 } satisfies Prisma.PopulationRecordInclude;
 
 export interface GovernoratePopulationRow {
@@ -30,7 +37,11 @@ export interface GovernoratePopulationRow {
 export class PopulationService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async create(villageId: string, dto: CreatePopulationRecordDto, actorId: string) {
+  async create(
+    villageId: string,
+    dto: CreatePopulationRecordDto,
+    actorId: string,
+  ) {
     await this.ensureVillageExists(villageId);
     await this.ensureSourceUsable(dto.sourceId);
 
@@ -41,7 +52,14 @@ export class PopulationService {
           data: { ...dto, villageId, submittedById: actorId },
           include: RECORD_INCLUDE,
         });
-        await this.writeAudit(tx, actorId, AuditAction.CREATE, record.id, null, record);
+        await this.writeAudit(
+          tx,
+          actorId,
+          AuditAction.CREATE,
+          record.id,
+          null,
+          record,
+        );
         return record;
       });
     } catch (error) {
@@ -53,13 +71,23 @@ export class PopulationService {
    * Population history grouped by year. Records from different sources are never
    * merged or overwritten; a year with different values is flagged as a conflict.
    */
-  async getHistory(villageId: string, query: QueryPopulationDto) {
+  async getHistory(
+    villageId: string,
+    query: QueryPopulationDto,
+    verifiedOnly = false,
+  ) {
     await this.ensureVillageExists(villageId);
 
     const records = await this.prisma.populationRecord.findMany({
       where: {
         villageId,
-        status: query.status,
+        status: verifiedOnly ? VerificationStatus.VERIFIED : query.status,
+        ...(verifiedOnly
+          ? {
+              village: { is: { status: VerificationStatus.VERIFIED } },
+              source: { is: { status: VerificationStatus.VERIFIED } },
+            }
+          : {}),
         year: { gte: query.fromYear, lte: query.toYear },
       },
       include: RECORD_INCLUDE,
@@ -75,7 +103,7 @@ export class PopulationService {
 
     return {
       villageId,
-      status: query.status,
+      status: verifiedOnly ? VerificationStatus.VERIFIED : query.status,
       years: [...byYear.entries()].map(([year, yearRecords]) => ({
         year,
         hasConflict: new Set(yearRecords.map((r) => r.population)).size > 1,
@@ -84,9 +112,18 @@ export class PopulationService {
     };
   }
 
-  async findOne(id: string) {
+  async findOne(id: string, verifiedOnly = false) {
     const record = await this.prisma.populationRecord.findUnique({
-      where: { id },
+      where: {
+        id,
+        ...(verifiedOnly
+          ? {
+              status: VerificationStatus.VERIFIED,
+              village: { is: { status: VerificationStatus.VERIFIED } },
+              source: { is: { status: VerificationStatus.VERIFIED } },
+            }
+          : {}),
+      },
       include: RECORD_INCLUDE,
     });
     if (!record) {
@@ -113,7 +150,14 @@ export class PopulationService {
           data: dto,
           include: RECORD_INCLUDE,
         });
-        await this.writeAudit(tx, actorId, AuditAction.UPDATE, id, existing, updated);
+        await this.writeAudit(
+          tx,
+          actorId,
+          AuditAction.UPDATE,
+          id,
+          existing,
+          updated,
+        );
         return updated;
       });
     } catch (error) {
@@ -140,12 +184,17 @@ export class PopulationService {
         COALESCE(SUM(latest."population"), 0)::int AS "totalPopulation",
         MAX(latest."year")                      AS "latestYear"
       FROM "Governorate" g
-      LEFT JOIN "Village" v ON v."governorateId" = g."id"
+      LEFT JOIN "Village" v ON v."governorateId" = g."id" AND v."status" = 'VERIFIED'
       LEFT JOIN (
         SELECT DISTINCT ON (pr."villageId")
           pr."villageId", pr."population", pr."year"
         FROM "PopulationRecord" pr
         WHERE pr."status" = 'VERIFIED'
+          AND EXISTS (
+            SELECT 1 FROM "Source" s
+            WHERE s."id" = pr."sourceId"
+              AND s."status" = 'VERIFIED'
+          )
         ORDER BY pr."villageId", pr."year" DESC, pr."reviewedAt" DESC
       ) latest ON latest."villageId" = v."id"
       GROUP BY g."id", g."nameAr", g."nameEn"
@@ -168,7 +217,12 @@ export class PopulationService {
       // Conditional update: if two editors review at the same moment, only one succeeds.
       const { count } = await tx.populationRecord.updateMany({
         where: { id, status: VerificationStatus.PENDING },
-        data: { status, reviewedById: reviewerId, reviewedAt: new Date(), reviewNote: note },
+        data: {
+          status,
+          reviewedById: reviewerId,
+          reviewedAt: new Date(),
+          reviewNote: note,
+        },
       });
       if (count === 0) {
         throw new ConflictException('Only pending records can be reviewed');
@@ -179,7 +233,9 @@ export class PopulationService {
         include: RECORD_INCLUDE,
       });
       const action =
-        status === VerificationStatus.VERIFIED ? AuditAction.VERIFY : AuditAction.REJECT;
+        status === VerificationStatus.VERIFIED
+          ? AuditAction.VERIFY
+          : AuditAction.REJECT;
       await this.writeAudit(tx, reviewerId, action, id, existing, updated);
       return updated;
     });
@@ -204,7 +260,9 @@ export class PopulationService {
       throw new NotFoundException(`Source ${sourceId} not found`);
     }
     if (source.status === VerificationStatus.REJECTED) {
-      throw new UnprocessableEntityException('A rejected source cannot be cited');
+      throw new UnprocessableEntityException(
+        'A rejected source cannot be cited',
+      );
     }
   }
 
@@ -217,28 +275,25 @@ export class PopulationService {
     before: unknown,
     after: unknown,
   ) {
-    return tx.auditLog.create({
-      data: {
-        actorId,
-        action,
-        entityType: ENTITY_TYPE,
-        entityId,
-        before: before ? toJson(before) : undefined,
-        after: after ? toJson(after) : undefined,
-      },
+    return writeAudit(tx, {
+      actorId,
+      action,
+      entityType: ENTITY_TYPE,
+      entityId,
+      before,
+      after,
     });
   }
 
   private mapDuplicate(error: unknown) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === 'P2002'
+    ) {
       return new ConflictException(
         'An identical record (same village, year, source and population) already exists',
       );
     }
     return error;
   }
-}
-
-function toJson(value: unknown): Prisma.InputJsonValue {
-  return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 }

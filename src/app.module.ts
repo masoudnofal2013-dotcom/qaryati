@@ -16,8 +16,20 @@ import { EconomyModule } from './modules/economy/economy.module';
 import { FacilitiesModule } from './modules/facilities/facilities.module';
 import { DatabaseModule } from './database/database.module';
 
+import { ConfigModule } from '@nestjs/config';
+import { validateEnv } from './config/env.validation';
+
 @Module({
   imports: [
+    ConfigModule.forRoot({
+  isGlobal: true,
+  envFilePath:
+    process.env.NODE_ENV === 'test'
+      ? '.env.test'
+      : '.env',
+  ignoreEnvFile: process.env.NODE_ENV === 'production',
+  validate: validateEnv,
+}),
     AuthModule,
     UsersModule,
     AuditModule,
