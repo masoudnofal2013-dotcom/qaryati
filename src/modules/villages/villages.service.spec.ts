@@ -153,6 +153,28 @@ describe('VillagesService', () => {
       expect(result.village.latitude).toBe(31.92);
     });
 
+    it('falls back to the village name alone when "name, governorate" is not found', async () => {
+      prisma.village.findUnique.mockResolvedValue(village);
+      geocoding.geocode
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ latitude: 32.27, longitude: 35.19, displayName: 'x', provider: 'nominatim' });
+      prisma.village.update.mockResolvedValue({ ...village, latitude: 32.27, longitude: 35.19 });
+
+      await service.geocode(VILLAGE_ID, false, USER_ID);
+
+      expect(geocoding.geocode).toHaveBeenNthCalledWith(1, 'Beitin, Ramallah and al-Bireh');
+      expect(geocoding.geocode).toHaveBeenNthCalledWith(2, 'Beitin');
+    });
+
+    it('returns 404 after trying every query form', async () => {
+      prisma.village.findUnique.mockResolvedValue(village);
+      geocoding.geocode.mockResolvedValue(null);
+      await expect(service.geocode(VILLAGE_ID, false, USER_ID)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(geocoding.geocode).toHaveBeenCalledTimes(3);
+    });
+
     it('returns 503 when the external provider is down', async () => {
       prisma.village.findUnique.mockResolvedValue(village);
       geocoding.geocode.mockRejectedValue(new ExternalServiceError('down'));

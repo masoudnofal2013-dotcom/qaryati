@@ -9,7 +9,7 @@ import {
 import { AuditAction, Prisma } from '../../generated/prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { GeocodingService } from '../geography/geocoding/geocoding.service';
-import { ExternalServiceError } from '../geography/geocoding/geocoding.types';
+import { ExternalServiceError, GeocodeResult } from '../geography/geocoding/geocoding.types';
 import { CreateVillageNameDto } from './dto/create-village-name.dto';
 import { CreateVillageDto } from './dto/create-village.dto';
 import { QueryVillagesDto, VillageSortField } from './dto/query-villages.dto';
@@ -168,14 +168,28 @@ export class VillagesService {
       throw new ConflictException('Village already has coordinates; use overwrite=true to replace them');
     }
 
-    const query = [
-      village.nameEn ?? village.nameAr,
-      village.governorate.nameEn ?? village.governorate.nameAr,
-    ].join(', ');
+    // OpenStreetMap often files villages under areas that are not the governorate name
+    // (e.g. "Area B, West Bank"), so "name, governorate" can miss. Try from the most
+    // specific query to the least specific and stop at the first match.
+    const governorateName = village.governorate.nameEn ?? village.governorate.nameAr;
+    const candidates = [
+      ...new Set(
+        [
+          `${village.nameEn ?? village.nameAr}, ${governorateName}`,
+          village.nameEn,
+          village.nameAr,
+        ].filter((q): q is string => Boolean(q)),
+      ),
+    ];
 
-    let result;
+    let result: GeocodeResult | null = null;
     try {
-      result = await this.geocoding.geocode(query);
+      for (const query of candidates) {
+        result = await this.geocoding.geocode(query);
+        if (result) {
+          break;
+        }
+      }
     } catch (error) {
       if (error instanceof ExternalServiceError) {
         throw new ServiceUnavailableException('Geocoding service is temporarily unavailable, try again later');
@@ -183,13 +197,14 @@ export class VillagesService {
       throw error;
     }
     if (!result) {
-      throw new NotFoundException(`No location found for "${query}"`);
+      throw new NotFoundException(`No location found (tried: ${candidates.join(' | ')})`);
     }
+    const found = result;
 
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.village.update({
         where: { id },
-        data: { latitude: result.latitude, longitude: result.longitude },
+        data: { latitude: found.latitude, longitude: found.longitude },
         include: LIST_INCLUDE,
       });
       await writeAudit(tx, {
@@ -198,9 +213,9 @@ export class VillagesService {
         entityType: 'Village',
         entityId: id,
         before: { latitude: village.latitude, longitude: village.longitude },
-        after: { latitude: result.latitude, longitude: result.longitude, geocodedFrom: result.displayName },
+        after: { latitude: found.latitude, longitude: found.longitude, geocodedFrom: found.displayName },
       });
-      return { village: updated, geocoding: result };
+      return { village: updated, geocoding: found };
     });
   }
 
