@@ -1,35 +1,30 @@
-﻿import { Injectable, NotFoundException } from '@nestjs/common';
-import { Landmark, VerificationStatus } from '../../generated/prisma/client';
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { AuditAction, Landmark, VerificationStatus } from '../../generated/prisma/client';
+import { AuditService } from '../audit/audit.service';
 import { Paginated, toPaginated } from '../../common/pagination-query.dto';
-import { assertCoordinatesPair, villageNotFound } from '../../common/village-content.rules';
+import { assertCoordinatesPair, notPendingConflict, PUBLIC_VILLAGE_CONTENT_WHERE, reviewAuditAction, villageNotFound } from '../../common/village-content.rules';
 import { CreateLandmarkDto } from './dto/create-landmark.dto';
 import { LandmarkQueryDto } from './dto/landmark-query.dto';
 import { UpdateLandmarkDto } from './dto/update-landmark.dto';
 import { LandmarksRepository } from './landmarks.repository';
 
-// TODO(auth): when Member 1 merges auth + audit:
-//   - receive the current user in create/update/remove
-//   - CONTRIBUTOR â†’ PENDING, EDITOR/ADMIN â†’ VERIFIED
-//   - wrap each write + auditService.log() in one transaction
+const ENTITY_TYPE = 'Landmark';
+const LABEL = 'Landmark';
 
 @Injectable()
 export class LandmarksService {
-  constructor(private readonly repo: LandmarksRepository) {}
+  constructor(
+    private readonly repo: LandmarksRepository,
+    private readonly audit: AuditService,
+  ) {}
 
   async listForVillage(villageId: string, q: LandmarkQueryDto, verifiedOnly = false): Promise<Paginated<Landmark>> {
     await this.assertVillageExists(villageId);
     const [rows, total] = await this.repo.findMany({
       where: {
         villageId,
-        status: verifiedOnly ? VerificationStatus.VERIFIED : q.status,
         ...(q.type && { type: q.type }),
-        ...(verifiedOnly ? {
-          village: { is: { status: VerificationStatus.VERIFIED } },
-          OR: [
-            { sourceId: null },
-            { source: { is: { status: VerificationStatus.VERIFIED } } },
-          ],
-        } : {}),
+        ...(verifiedOnly ? PUBLIC_VILLAGE_CONTENT_WHERE : { status: q.status }),
       },
       orderBy: { [q.sortBy]: q.order },
       skip: (q.page - 1) * q.limit,
@@ -39,31 +34,74 @@ export class LandmarksService {
   }
 
   async getById(id: string, verifiedOnly = false): Promise<Landmark> {
-    const landmark = await (verifiedOnly ? this.repo.findById(id, true) : this.repo.findById(id));
-    if (!landmark) {
-      throw new NotFoundException({ code: 'LANDMARK_NOT_FOUND', message: `Landmark ${id} not found` });
-    }
-    return landmark;
+    const item = await this.repo.findById(id, verifiedOnly);
+    if (!item) throw this.notFound(id);
+    return item;
   }
 
-  async create(villageId: string, dto: CreateLandmarkDto): Promise<Landmark> {
+  /** New content always starts as PENDING, whoever submits it, and waits for an editor's review. */
+  async create(villageId: string, dto: CreateLandmarkDto, actorId: string): Promise<Landmark> {
     await this.assertVillageExists(villageId);
     assertCoordinatesPair(dto.latitude, dto.longitude);
-    return this.repo.create({ ...dto, villageId, status: VerificationStatus.PENDING });
+    return this.repo.transaction(async (tx) => {
+      const created = await this.repo.create({ ...dto, villageId, status: VerificationStatus.PENDING }, tx);
+      await this.audit.log(tx, {
+        actorId, action: AuditAction.CREATE, entityType: ENTITY_TYPE, entityId: created.id, after: created,
+      });
+      return created;
+    });
   }
 
-  async update(id: string, dto: UpdateLandmarkDto): Promise<Landmark> {
+  async update(id: string, dto: UpdateLandmarkDto, actorId: string): Promise<Landmark> {
     const before = await this.getById(id);
     assertCoordinatesPair(dto.latitude ?? before.latitude, dto.longitude ?? before.longitude);
-    return this.repo.update(id, dto);
+    return this.repo.transaction(async (tx) => {
+      const updated = await this.repo.update(id, dto, tx);
+      await this.audit.log(tx, {
+        actorId, action: AuditAction.UPDATE, entityType: ENTITY_TYPE, entityId: id, before, after: updated,
+      });
+      return updated;
+    });
   }
 
-  async remove(id: string): Promise<void> {
-    await this.getById(id);
-    await this.repo.delete(id);
+  async remove(id: string, actorId: string): Promise<void> {
+    const before = await this.getById(id);
+    await this.repo.transaction(async (tx) => {
+      await this.repo.delete(id, tx);
+      await this.audit.log(tx, {
+        actorId, action: AuditAction.DELETE, entityType: ENTITY_TYPE, entityId: id, before,
+      });
+    });
+  }
+
+  verify(id: string, actorId: string, note?: string): Promise<Landmark> {
+    return this.review(id, VerificationStatus.VERIFIED, actorId, note);
+  }
+
+  reject(id: string, actorId: string, note: string): Promise<Landmark> {
+    return this.review(id, VerificationStatus.REJECTED, actorId, note);
+  }
+
+  /** Status change and its audit entry are written together or not at all. */
+  private async review(id: string, status: VerificationStatus, actorId: string, note?: string): Promise<Landmark> {
+    const before = await this.getById(id);
+    return this.repo.transaction(async (tx) => {
+      if ((await this.repo.setStatusIfPending(id, status, tx)) === 0) throw notPendingConflict(LABEL);
+      const after = await this.repo.findById(id, false, tx);
+      if (!after) throw this.notFound(id);
+      await this.audit.log(tx, {
+        actorId, action: reviewAuditAction(status), entityType: ENTITY_TYPE, entityId: id,
+        before, after: { ...after, reviewNote: note },
+      });
+      return after;
+    });
   }
 
   private async assertVillageExists(villageId: string): Promise<void> {
     if (!(await this.repo.villageExists(villageId))) throw villageNotFound(villageId);
+  }
+
+  private notFound(id: string): NotFoundException {
+    return new NotFoundException({ code: 'LANDMARK_NOT_FOUND', message: `${LABEL} ${id} not found` });
   }
 }

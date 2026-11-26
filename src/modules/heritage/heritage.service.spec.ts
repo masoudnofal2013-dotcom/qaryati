@@ -1,59 +1,61 @@
-import { NotFoundException } from '@nestjs/common';
-import { HeritageType, VerificationStatus } from '../../generated/prisma/client';
+import { ConflictException, NotFoundException } from '@nestjs/common';
+import { AuditAction, HeritageType, VerificationStatus } from '../../generated/prisma/client';
+import { PUBLIC_VILLAGE_CONTENT_WHERE } from '../../common/village-content.rules';
 import { HeritageService } from './heritage.service';
 
 describe('HeritageService', () => {
   const villageId = '11111111-1111-1111-1111-111111111111';
+  const actor = '22222222-2222-2222-2222-222222222222';
+  const tx = { tx: true };
   let repo: Record<string, jest.Mock>;
+  let audit: { log: jest.Mock };
   let service: HeritageService;
 
   beforeEach(() => {
     repo = {
+      transaction: jest.fn().mockImplementation((fn) => fn(tx)),
       villageExists: jest.fn().mockResolvedValue(true),
       findMany: jest.fn().mockResolvedValue([[], 0]),
       findById: jest.fn(),
       create: jest.fn().mockImplementation(async (data) => ({ id: 'x-1', ...data })),
       update: jest.fn().mockImplementation(async (id, data) => ({ id, ...data })),
       delete: jest.fn().mockResolvedValue({}),
+      setStatusIfPending: jest.fn().mockResolvedValue(1),
     };
-    service = new HeritageService(repo as any);
+    audit = { log: jest.fn().mockResolvedValue(undefined) };
+    service = new HeritageService(repo as any, audit as any);
   });
 
   const dto = { name: 'المسخّن', type: HeritageType.FOOD };
 
-  it('creates new items as PENDING', async () => {
-    const result = await service.create(villageId, dto);
+  it('creates new items as PENDING and audits them in the same transaction', async () => {
+    const result = await service.create(villageId, dto, actor);
     expect(result.status).toBe(VerificationStatus.PENDING);
-    expect(repo.create).toHaveBeenCalledWith(expect.objectContaining({ villageId }));
+    expect(repo.create).toHaveBeenCalledWith(expect.objectContaining({ villageId }), tx);
+    expect(audit.log).toHaveBeenCalledWith(tx, expect.objectContaining({ actorId: actor, action: AuditAction.CREATE, entityId: 'x-1' }));
   });
 
   it('rejects an item for a missing village', async () => {
     repo.villageExists.mockResolvedValue(false);
-    await expect(service.create(villageId, dto)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.create(villageId, dto, actor)).rejects.toBeInstanceOf(NotFoundException);
     expect(repo.create).not.toHaveBeenCalled();
   });
 
-  it('updates an existing item', async () => {
-    repo.findById.mockResolvedValue({ id: 'x-1' });
-    await service.update('x-1', { description: 'new' });
-    expect(repo.update).toHaveBeenCalledWith('x-1', { description: 'new' });
+  it('shows only public content to anonymous readers', async () => {
+    await service.listForVillage(villageId, { page: 1, limit: 20, order: 'asc', sortBy: 'name', status: VerificationStatus.PENDING } as any, true);
+    expect(repo.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ villageId, ...PUBLIC_VILLAGE_CONTENT_WHERE }),
+    }));
   });
 
-  it('returns 404 when updating an unknown item', async () => {
-    repo.findById.mockResolvedValue(null);
-    await expect(service.update('x', { description: 'new' })).rejects.toBeInstanceOf(NotFoundException);
-    expect(repo.update).not.toHaveBeenCalled();
-  });
-
-  it('paginates and filters by status and type', async () => {
+  it('lets editors filter by status and paginates', async () => {
     repo.findMany.mockResolvedValue([[{ id: 'a' }], 41]);
     const res = await service.listForVillage(villageId, {
-      page: 3, limit: 20, order: 'asc', sortBy: 'name',
-      status: VerificationStatus.VERIFIED, type: HeritageType.FOOD,
-    });
+      page: 3, limit: 20, order: 'asc', sortBy: 'name', status: VerificationStatus.PENDING, type: HeritageType.FOOD,
+    } as any, false);
     expect(repo.findMany).toHaveBeenCalledWith(expect.objectContaining({
       skip: 40, take: 20,
-      where: { villageId, status: VerificationStatus.VERIFIED, type: HeritageType.FOOD },
+      where: { villageId, type: HeritageType.FOOD, status: VerificationStatus.PENDING },
     }));
     expect(res.meta).toEqual({ page: 3, limit: 20, total: 41, totalPages: 3 });
   });
@@ -63,9 +65,48 @@ describe('HeritageService', () => {
     await expect(service.getById('x')).rejects.toBeInstanceOf(NotFoundException);
   });
 
-  it('deletes an existing item', async () => {
-    repo.findById.mockResolvedValue({ id: 'x-1' });
-    await service.remove('x-1');
-    expect(repo.delete).toHaveBeenCalledWith('x-1');
+  it('audits before/after values on update', async () => {
+    const before = { id: 'x-1', description: 'old', latitude: null, longitude: null };
+    repo.findById.mockResolvedValue(before);
+    await service.update('x-1', { description: 'new' }, actor);
+    expect(audit.log).toHaveBeenCalledWith(tx, expect.objectContaining({
+      action: AuditAction.UPDATE, before, after: expect.objectContaining({ description: 'new' }),
+    }));
+  });
+
+  it('deletes and audits the deleted values', async () => {
+    const before = { id: 'x-1' };
+    repo.findById.mockResolvedValue(before);
+    await service.remove('x-1', actor);
+    expect(repo.delete).toHaveBeenCalledWith('x-1', tx);
+    expect(audit.log).toHaveBeenCalledWith(tx, expect.objectContaining({ action: AuditAction.DELETE, before }));
+  });
+
+  it('verifies a pending item and audits it with the note', async () => {
+    repo.findById
+      .mockResolvedValueOnce({ id: 'x-1', status: VerificationStatus.PENDING })
+      .mockResolvedValueOnce({ id: 'x-1', status: VerificationStatus.VERIFIED });
+    const result = await service.verify('x-1', actor, 'checked');
+    expect(repo.setStatusIfPending).toHaveBeenCalledWith('x-1', VerificationStatus.VERIFIED, tx);
+    expect(result.status).toBe(VerificationStatus.VERIFIED);
+    expect(audit.log).toHaveBeenCalledWith(tx, expect.objectContaining({
+      action: AuditAction.VERIFY, after: expect.objectContaining({ reviewNote: 'checked' }),
+    }));
+  });
+
+  it('rejects a pending item', async () => {
+    repo.findById
+      .mockResolvedValueOnce({ id: 'x-1', status: VerificationStatus.PENDING })
+      .mockResolvedValueOnce({ id: 'x-1', status: VerificationStatus.REJECTED });
+    await service.reject('x-1', actor, 'no source');
+    expect(repo.setStatusIfPending).toHaveBeenCalledWith('x-1', VerificationStatus.REJECTED, tx);
+    expect(audit.log).toHaveBeenCalledWith(tx, expect.objectContaining({ action: AuditAction.REJECT }));
+  });
+
+  it('refuses to review an item that is no longer pending', async () => {
+    repo.findById.mockResolvedValue({ id: 'x-1', status: VerificationStatus.VERIFIED });
+    repo.setStatusIfPending.mockResolvedValue(0);
+    await expect(service.verify('x-1', actor)).rejects.toBeInstanceOf(ConflictException);
+    expect(audit.log).not.toHaveBeenCalled();
   });
 });
