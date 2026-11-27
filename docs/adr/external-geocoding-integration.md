@@ -37,6 +37,10 @@ risk is that a problem outside our control breaks normal use of the API.
    503 Service Unavailable and nothing is changed.
 8. **Auditing.** Coordinates set by geocoding are written to the audit log with the
    provider's display name, so their origin is traceable.
+9. **Review after geocoding.** Saving geocoded coordinates counts as an edit: the village
+   goes back to `PENDING`, and the user who geocoded it cannot verify it (four-eyes rule).
+   Nominatim can match a different place with the same or a similar name, so a second
+   person checks the result before visitors see it.
 
 ## Alternatives considered
 
@@ -62,4 +66,6 @@ Negative:
 - The rate limit is per process; with several app instances a shared limiter (e.g. in
   Redis) would be needed.
 - A worst-case failing request takes about 10 s (3 attempts x 3 s + backoff) before 503.
-- Nominatim results can be imprecise for small villages, so editors should review them.
+- Nominatim results can be imprecise for small villages. This is handled by decision 9,
+  at the cost of hiding a verified village from visitors until the new coordinates are
+  reviewed.
