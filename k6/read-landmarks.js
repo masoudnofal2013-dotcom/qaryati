@@ -1,8 +1,9 @@
-// Read-heavy scenario: list a village's landmarks (filter + sort + paginate) and open one.
+// Read-heavy scenario (public, no login):
+//   village search → village details → landmark list (filter/sort/paginate) → landmark details
 // Run: k6 run --summary-export=k6/results/read-before.json k6/read-landmarks.js
 import http from 'k6/http';
 import { check, sleep } from 'k6';
-import { BASE_URL, LANDMARK_TYPES, VILLAGE_IDS, pick } from './lib/config.js';
+import { BASE_URL, LANDMARK_TYPES, SEARCH_TERMS, pick, publicVillageIds } from './lib/config.js';
 
 export const options = {
   scenarios: {
@@ -18,20 +19,33 @@ export const options = {
   thresholds: {
     http_req_failed: ['rate<0.01'],
     http_req_duration: ['p(95)<500'],
+    'http_req_duration{name:landmarks_list}': ['p(95)<500'],
+    'http_req_duration{name:villages_search}': ['p(95)<500'],
   },
   summaryTrendStats: ['avg', 'min', 'med', 'p(90)', 'p(95)', 'max'],
 };
 
-export default function () {
-  const villageId = pick(VILLAGE_IDS);
+export function setup() {
+  return { villageIds: publicVillageIds() };
+}
 
-  // 1) default listing: VERIFIED, sorted by name, first page
+export default function ({ villageIds }) {
+  const villageId = pick(villageIds);
+
+  const search = http.get(
+    `${BASE_URL}/villages?search=${encodeURIComponent(pick(SEARCH_TERMS))}&limit=20`,
+    { tags: { name: 'villages_search' } },
+  );
+  check(search, { 'search 200': (r) => r.status === 200 });
+
+  const village = http.get(`${BASE_URL}/villages/${villageId}`, { tags: { name: 'village_details' } });
+  check(village, { 'village 200': (r) => r.status === 200 });
+
   const list = http.get(`${BASE_URL}/villages/${villageId}/landmarks?sortBy=name&limit=20`, {
     tags: { name: 'landmarks_list' },
   });
   check(list, { 'list 200': (r) => r.status === 200 });
 
-  // 2) filtered + sorted + deeper page
   const page = 1 + Math.floor(Math.random() * 5);
   const filtered = http.get(
     `${BASE_URL}/villages/${villageId}/landmarks?type=${pick(LANDMARK_TYPES)}&sortBy=createdAt&order=desc&page=${page}&limit=20`,
@@ -39,7 +53,6 @@ export default function () {
   );
   check(filtered, { 'filtered 200': (r) => r.status === 200 });
 
-  // 3) details of one landmark from the list
   const rows = list.status === 200 ? list.json('data') : [];
   if (rows && rows.length > 0) {
     const one = http.get(`${BASE_URL}/landmarks/${pick(rows).id}`, { tags: { name: 'landmark_details' } });

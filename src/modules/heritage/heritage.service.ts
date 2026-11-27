@@ -1,35 +1,30 @@
-﻿import { Injectable, NotFoundException } from '@nestjs/common';
-import { HeritageItem, VerificationStatus } from '../../generated/prisma/client';
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { AuditAction, HeritageItem, VerificationStatus } from '../../generated/prisma/client';
+import { AuditService } from '../audit/audit.service';
 import { Paginated, toPaginated } from '../../common/pagination-query.dto';
-import { villageNotFound } from '../../common/village-content.rules';
+import { notPendingConflict, PUBLIC_VILLAGE_CONTENT_WHERE, reviewAuditAction, selfReviewForbidden, villageNotFound } from '../../common/village-content.rules';
 import { CreateHeritageDto } from './dto/create-heritage.dto';
 import { HeritageQueryDto } from './dto/heritage-query.dto';
 import { UpdateHeritageDto } from './dto/update-heritage.dto';
 import { HeritageRepository } from './heritage.repository';
 
-// TODO(auth): when Member 1 merges auth + audit:
-//   - receive the current user in create/update/remove
-//   - CONTRIBUTOR â†’ PENDING, EDITOR/ADMIN â†’ VERIFIED
-//   - wrap each write + auditService.log() in one transaction
+const ENTITY_TYPE = 'HeritageItem';
+const LABEL = 'Heritage item';
 
 @Injectable()
 export class HeritageService {
-  constructor(private readonly repo: HeritageRepository) {}
+  constructor(
+    private readonly repo: HeritageRepository,
+    private readonly audit: AuditService,
+  ) {}
 
   async listForVillage(villageId: string, q: HeritageQueryDto, verifiedOnly = false): Promise<Paginated<HeritageItem>> {
     await this.assertVillageExists(villageId);
     const [rows, total] = await this.repo.findMany({
       where: {
         villageId,
-        status: verifiedOnly ? VerificationStatus.VERIFIED : q.status,
         ...(q.type && { type: q.type }),
-        ...(verifiedOnly ? {
-          village: { is: { status: VerificationStatus.VERIFIED } },
-          OR: [
-            { sourceId: null },
-            { source: { is: { status: VerificationStatus.VERIFIED } } },
-          ],
-        } : {}),
+        ...(verifiedOnly ? PUBLIC_VILLAGE_CONTENT_WHERE : { status: q.status }),
       },
       orderBy: { [q.sortBy]: q.order },
       skip: (q.page - 1) * q.limit,
@@ -39,30 +34,73 @@ export class HeritageService {
   }
 
   async getById(id: string, verifiedOnly = false): Promise<HeritageItem> {
-    const item = await (verifiedOnly ? this.repo.findById(id, true) : this.repo.findById(id));
-    if (!item) {
-      throw new NotFoundException({ code: 'HERITAGE_ITEM_NOT_FOUND', message: `Heritage item ${id} not found` });
-    }
+    const item = await this.repo.findById(id, verifiedOnly);
+    if (!item) throw this.notFound(id);
     return item;
   }
 
-  async create(villageId: string, dto: CreateHeritageDto): Promise<HeritageItem> {
+  /** New content always starts as PENDING, whoever submits it, and waits for an editor's review. */
+  async create(villageId: string, dto: CreateHeritageDto, actorId: string): Promise<HeritageItem> {
     await this.assertVillageExists(villageId);
-    return this.repo.create({ ...dto, villageId, status: VerificationStatus.PENDING });
+    return this.repo.transaction(async (tx) => {
+      const created = await this.repo.create({ ...dto, villageId, status: VerificationStatus.PENDING }, tx);
+      await this.audit.log(tx, {
+        actorId, action: AuditAction.CREATE, entityType: ENTITY_TYPE, entityId: created.id, after: created,
+      });
+      return created;
+    });
   }
 
-  async update(id: string, dto: UpdateHeritageDto): Promise<HeritageItem> {
-    await this.getById(id);
-    return this.repo.update(id, dto);
+  async update(id: string, dto: UpdateHeritageDto, actorId: string): Promise<HeritageItem> {
+    const before = await this.getById(id);
+    return this.repo.transaction(async (tx) => {
+      const updated = await this.repo.update(id, dto, tx);
+      await this.audit.log(tx, {
+        actorId, action: AuditAction.UPDATE, entityType: ENTITY_TYPE, entityId: id, before, after: updated,
+      });
+      return updated;
+    });
   }
 
-  async remove(id: string): Promise<void> {
-    await this.getById(id);
-    await this.repo.delete(id);
+  async remove(id: string, actorId: string): Promise<void> {
+    const before = await this.getById(id);
+    await this.repo.transaction(async (tx) => {
+      await this.repo.delete(id, tx);
+      await this.audit.log(tx, {
+        actorId, action: AuditAction.DELETE, entityType: ENTITY_TYPE, entityId: id, before,
+      });
+    });
+  }
+
+  verify(id: string, actorId: string, note?: string): Promise<HeritageItem> {
+    return this.review(id, VerificationStatus.VERIFIED, actorId, note);
+  }
+
+  reject(id: string, actorId: string, note: string): Promise<HeritageItem> {
+    return this.review(id, VerificationStatus.REJECTED, actorId, note);
+  }
+
+  /** Status change and its audit entry are written together or not at all. */
+  private async review(id: string, status: VerificationStatus, actorId: string, note?: string): Promise<HeritageItem> {
+    const before = await this.getById(id);
+    if ((await this.repo.creatorId(id)) === actorId) throw selfReviewForbidden(LABEL);
+    return this.repo.transaction(async (tx) => {
+      if ((await this.repo.setStatusIfPending(id, status, tx)) === 0) throw notPendingConflict(LABEL);
+      const after = await this.repo.findById(id, false, tx);
+      if (!after) throw this.notFound(id);
+      await this.audit.log(tx, {
+        actorId, action: reviewAuditAction(status), entityType: ENTITY_TYPE, entityId: id,
+        before, after: { ...after, reviewNote: note },
+      });
+      return after;
+    });
   }
 
   private async assertVillageExists(villageId: string): Promise<void> {
     if (!(await this.repo.villageExists(villageId))) throw villageNotFound(villageId);
   }
-}
 
+  private notFound(id: string): NotFoundException {
+    return new NotFoundException({ code: 'HERITAGE_ITEM_NOT_FOUND', message: `${LABEL} ${id} not found` });
+  }
+}
