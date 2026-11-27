@@ -6,7 +6,7 @@ import {
 } from '../../common/content-access';
 
 import { Roles } from '../../common/decorators/roles.decorator';
-import { Role } from '../../generated/prisma/client';
+import { Role, VerificationStatus } from '../../generated/prisma/client';
 
 import {
   Body,
@@ -26,13 +26,14 @@ import { CreateVillageNameDto } from './dto/create-village-name.dto';
 import { CreateVillageDto } from './dto/create-village.dto';
 import { GeocodeVillageQueryDto } from './dto/geocode-village.dto';
 import { QueryVillagesDto } from './dto/query-villages.dto';
+import { RejectContentDto, VerifyContentDto } from './dto/review-content.dto';
 import { UpdateVillageDto } from './dto/update-village.dto';
 import { VillagesService } from './villages.service';
 
-// TODO: add role guards once auth is merged:
-//   GET (all)                         -> public
-//   POST / PATCH, names, geocode      -> EDITOR, ADMIN
-//   DELETE village                    -> ADMIN
+// Access rules (enforced by the global JwtAuthGuard + RolesGuard):
+//   GET (all)                                   -> public; visitors and contributors see VERIFIED only
+//   POST / PATCH, names, geocode, verify/reject -> EDITOR, ADMIN
+//   DELETE village or name                      -> ADMIN
 @Controller('villages')
 export class VillagesController {
   constructor(private readonly villagesService: VillagesService) {}
@@ -71,6 +72,26 @@ export class VillagesController {
     return this.villagesService.update(id, dto, actorId);
   }
 
+  @Roles(Role.ADMIN, Role.EDITOR)
+  @Patch(':id/verify')
+  verify(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: VerifyContentDto,
+    @ActorId() actorId: string,
+  ) {
+    return this.villagesService.review(id, VerificationStatus.VERIFIED, actorId, dto);
+  }
+
+  @Roles(Role.ADMIN, Role.EDITOR)
+  @Patch(':id/reject')
+  reject(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: RejectContentDto,
+    @ActorId() actorId: string,
+  ) {
+    return this.villagesService.review(id, VerificationStatus.REJECTED, actorId, dto);
+  }
+
   @Roles(Role.ADMIN)
   @Delete(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
@@ -105,6 +126,40 @@ export class VillagesController {
     @ActorId() actorId: string,
   ) {
     return this.villagesService.addName(id, dto, actorId);
+  }
+
+  @Roles(Role.ADMIN, Role.EDITOR)
+  @Patch(':id/names/:nameId/verify')
+  verifyName(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('nameId', ParseUUIDPipe) nameId: string,
+    @Body() dto: VerifyContentDto,
+    @ActorId() actorId: string,
+  ) {
+    return this.villagesService.reviewName(
+      id,
+      nameId,
+      VerificationStatus.VERIFIED,
+      actorId,
+      dto,
+    );
+  }
+
+  @Roles(Role.ADMIN, Role.EDITOR)
+  @Patch(':id/names/:nameId/reject')
+  rejectName(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('nameId', ParseUUIDPipe) nameId: string,
+    @Body() dto: RejectContentDto,
+    @ActorId() actorId: string,
+  ) {
+    return this.villagesService.reviewName(
+      id,
+      nameId,
+      VerificationStatus.REJECTED,
+      actorId,
+      dto,
+    );
   }
 
   @Roles(Role.ADMIN)

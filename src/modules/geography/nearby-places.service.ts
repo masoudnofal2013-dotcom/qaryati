@@ -11,6 +11,11 @@ import {
 } from '@nestjs/common';
 import { AuditAction, PlaceType } from '../../generated/prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import {
+  reviewContent,
+  ReviewInput,
+  ReviewStatus,
+} from '../villages/review-content';
 import { writeAudit } from '../villages/write-audit';
 import { distanceKm } from './distance';
 import { CreateNearbyPlaceDto } from './dto/create-nearby-place.dto';
@@ -22,7 +27,8 @@ export class NearbyPlacesService {
   constructor(private readonly prisma: PrismaService) {}
 
   async list(villageId: string, verifiedOnly = false) {
-    await this.getVillage(villageId);
+    // Visitors get 404 for a village that is not public, instead of an empty list.
+    await this.getVillage(villageId, verifiedOnly);
     return this.prisma.nearbyPlace.findMany({
       where: {
         villageId,
@@ -100,6 +106,49 @@ export class NearbyPlacesService {
     });
   }
 
+  /** Verify or reject a pending nearby place (ADMIN / EDITOR, never its own author). */
+  review(
+    villageId: string,
+    nearbyId: string,
+    status: ReviewStatus,
+    reviewerId: string,
+    input: ReviewInput,
+  ) {
+    // The place must belong to the village in the URL.
+    const scope = { id: nearbyId, villageId };
+    return this.prisma.$transaction((tx) =>
+      reviewContent(
+        tx,
+        {
+          entityType: ENTITY_TYPE,
+          entityId: nearbyId,
+          load: () => tx.nearbyPlace.findFirst({ where: scope }),
+          notFound: () =>
+            new NotFoundException(
+              `Nearby place ${nearbyId} not found for this village`,
+            ),
+          setStatus: (where, newStatus) =>
+            tx.nearbyPlace.updateMany({
+              where: { ...scope, ...where },
+              data: { status: newStatus },
+            }),
+          reload: () =>
+            tx.nearbyPlace.findUniqueOrThrow({
+              where: { id: nearbyId },
+              include: {
+                relatedVillage: {
+                  select: { id: true, nameAr: true, nameEn: true },
+                },
+              },
+            }),
+        },
+        status,
+        reviewerId,
+        input,
+      ),
+    );
+  }
+
   async remove(villageId: string, nearbyId: string, actorId: string) {
     const place = await this.prisma.nearbyPlace.findFirst({
       where: { id: nearbyId, villageId },
@@ -121,9 +170,9 @@ export class NearbyPlacesService {
     });
   }
 
-  private async getVillage(id: string) {
+  private async getVillage(id: string, publicOnly = false) {
     const village = await this.prisma.village.findUnique({
-      where: { id },
+      where: { id, ...(publicOnly ? PUBLIC_VILLAGE_WHERE : {}) },
       select: {
         id: true,
         nameAr: true,
