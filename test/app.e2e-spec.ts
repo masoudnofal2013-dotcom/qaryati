@@ -10,14 +10,15 @@ describe('AppController (e2e)', () => {
   let app: INestApplication<App>;
 
   beforeEach(async () => {
-    const moduleFixture: TestingModule =
-      await Test.createTestingModule({
-        imports: [AppModule],
-      }).compile();
+    const moduleFixture: TestingModule = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
 
     app = moduleFixture.createNestApplication();
 
-    setupApp(app);
+    setupApp(app, {
+      enableRateLimit: true,
+    });
 
     await app.init();
   });
@@ -30,9 +31,7 @@ describe('AppController (e2e)', () => {
   });
 
   it('/ (GET) should return 404', () => {
-    return request(app.getHttpServer())
-      .get('/')
-      .expect(404);
+    return request(app.getHttpServer()).get('/').expect(404);
   });
 
   afterEach(async () => {

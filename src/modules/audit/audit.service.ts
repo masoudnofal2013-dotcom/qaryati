@@ -2,6 +2,8 @@ import { Injectable } from '@nestjs/common';
 
 import { AuditAction, Prisma } from '../../generated/prisma/client';
 
+import { getRequestId } from '../../common/context/request-context';
+
 export interface AuditEntry {
   actorId: string;
   action: AuditAction;
@@ -53,7 +55,7 @@ export function writeAudit(tx: Prisma.TransactionClient, entry: AuditEntry) {
       entityId: entry.entityId,
       before: toAuditJson(entry.before),
       after: toAuditJson(entry.after),
-      requestId: entry.requestId,
+      requestId: entry.requestId ?? getRequestId(),
     },
   });
 }

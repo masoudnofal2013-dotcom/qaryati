@@ -19,17 +19,17 @@ import { DatabaseModule } from './database/database.module';
 import { ConfigModule } from '@nestjs/config';
 import { validateEnv } from './config/env.validation';
 
+import { RateLimitModule } from './common/rate-limit/rate-limit.module';
+
 @Module({
   imports: [
+    RateLimitModule,
     ConfigModule.forRoot({
-  isGlobal: true,
-  envFilePath:
-    process.env.NODE_ENV === 'test'
-      ? '.env.test'
-      : '.env',
-  ignoreEnvFile: process.env.NODE_ENV === 'production',
-  validate: validateEnv,
-}),
+      isGlobal: true,
+      envFilePath: process.env.NODE_ENV === 'test' ? '.env.test' : '.env',
+      ignoreEnvFile: process.env.NODE_ENV === 'production',
+      validate: validateEnv,
+    }),
     AuthModule,
     UsersModule,
     AuditModule,

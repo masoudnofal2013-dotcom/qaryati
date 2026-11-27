@@ -8,6 +8,8 @@ import {
   Query,
 } from '@nestjs/common';
 
+import { ApiTags, ApiBearerAuth, ApiResponse } from '@nestjs/swagger';
+
 import { Role } from '../../generated/prisma/client';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { ActorId } from '../../common/decorators/actor-id.decorator';
@@ -18,6 +20,10 @@ import { UpdateRoleDto } from './dto/update-role.dto';
 import { UpdateUserStatusDto } from './dto/update-user-status.dto';
 
 @Roles(Role.ADMIN)
+@ApiTags('Users Management')
+@ApiBearerAuth('JWT')
+@ApiResponse({ status: 401, description: 'Unauthorized' })
+@ApiResponse({ status: 403, description: 'Admin role required' })
 @Controller('users')
 export class UsersController {
   constructor(private readonly usersService: UsersService) {}
