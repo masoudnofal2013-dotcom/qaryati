@@ -11,6 +11,7 @@ export class RedisGeocodingCache extends GeocodingCache implements OnModuleDestr
     maxRetriesPerRequest: 1,
     connectTimeout: 1000,
   });
+  private connecting?: Promise<void>;
 
   async get(key: string) {
     await this.ensureConnected();
@@ -28,7 +29,13 @@ export class RedisGeocodingCache extends GeocodingCache implements OnModuleDestr
 
   private async ensureConnected() {
     if (this.client.status === 'wait') {
-      await this.client.connect();
+      // Requests that arrive together before the first connection share one connect():
+      // ioredis rejects a second connect() with "already connecting", which would turn
+      // a working cache into a needless call to the external provider.
+      this.connecting ??= this.client.connect().finally(() => {
+        this.connecting = undefined;
+      });
     }
+    await this.connecting;
   }
 }
