@@ -25,6 +25,7 @@ import { CreateVillageNameDto } from './dto/create-village-name.dto';
 import { CreateVillageDto } from './dto/create-village.dto';
 import { QueryVillagesDto, VillageSortField } from './dto/query-villages.dto';
 import { UpdateVillageDto } from './dto/update-village.dto';
+import { reviewContent, ReviewInput, ReviewStatus } from './review-content';
 import { writeAudit } from './write-audit';
 
 const LIST_INCLUDE = {
@@ -168,7 +169,9 @@ export class VillagesService {
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.village.update({
         where: { id },
-        data: dto,
+        // Any edit sends the village back to review, even if it was verified
+        // (same policy as sources): visitors must only see content someone checked.
+        data: { ...dto, status: VerificationStatus.PENDING },
         include: LIST_INCLUDE,
       });
       await writeAudit(tx, {
@@ -269,7 +272,13 @@ export class VillagesService {
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.village.update({
         where: { id },
-        data: { latitude: found.latitude, longitude: found.longitude },
+        // Coordinates from OpenStreetMap can point to another place with the same name,
+        // so a geocoded village goes back to review like any other edit.
+        data: {
+          latitude: found.latitude,
+          longitude: found.longitude,
+          status: VerificationStatus.PENDING,
+        },
         include: LIST_INCLUDE,
       });
       await writeAudit(tx, {
@@ -277,10 +286,15 @@ export class VillagesService {
         action: AuditAction.UPDATE,
         entityType: 'Village',
         entityId: id,
-        before: { latitude: village.latitude, longitude: village.longitude },
+        before: {
+          latitude: village.latitude,
+          longitude: village.longitude,
+          status: village.status,
+        },
         after: {
           latitude: found.latitude,
           longitude: found.longitude,
+          status: updated.status,
           geocodedFrom: found.displayName,
         },
       });
@@ -288,10 +302,34 @@ export class VillagesService {
     });
   }
 
+  /** Verify or reject a pending village (ADMIN / EDITOR, never the village's own author). */
+  review(id: string, status: ReviewStatus, reviewerId: string, input: ReviewInput) {
+    return this.prisma.$transaction((tx) =>
+      reviewContent(
+        tx,
+        {
+          entityType: 'Village',
+          entityId: id,
+          load: () => tx.village.findUnique({ where: { id } }),
+          notFound: () => new NotFoundException(`Village ${id} not found`),
+          setStatus: (where, newStatus) =>
+            tx.village.updateMany({ where: { id, ...where }, data: { status: newStatus } }),
+          reload: () =>
+            tx.village.findUniqueOrThrow({ where: { id }, include: LIST_INCLUDE }),
+        },
+        status,
+        reviewerId,
+        input,
+      ),
+    );
+  }
+
   // ---------- alternative / historical names ----------
 
   async listNames(villageId: string, verifiedOnly = false) {
-    await this.getVillageOrThrow(villageId);
+    // Visitors get 404 for a village that is not public, instead of an empty list
+    // that would reveal the village exists.
+    await this.getVillageOrThrow(villageId, verifiedOnly);
     return this.prisma.villageName.findMany({
       where: {
         villageId,
@@ -337,6 +375,43 @@ export class VillagesService {
       });
       return name;
     });
+  }
+
+  /** Verify or reject a pending alternative/historical name of a village. */
+  reviewName(
+    villageId: string,
+    nameId: string,
+    status: ReviewStatus,
+    reviewerId: string,
+    input: ReviewInput,
+  ) {
+    // The name must belong to the village in the URL, so ids from different villages cannot be mixed.
+    const scope = { id: nameId, villageId };
+    return this.prisma.$transaction((tx) =>
+      reviewContent(
+        tx,
+        {
+          entityType: 'VillageName',
+          entityId: nameId,
+          load: () => tx.villageName.findFirst({ where: scope }),
+          notFound: () =>
+            new NotFoundException(`Name ${nameId} not found for this village`),
+          setStatus: (where, newStatus) =>
+            tx.villageName.updateMany({
+              where: { ...scope, ...where },
+              data: { status: newStatus },
+            }),
+          reload: () =>
+            tx.villageName.findUniqueOrThrow({
+              where: { id: nameId },
+              include: { source: { select: { id: true, title: true } } },
+            }),
+        },
+        status,
+        reviewerId,
+        input,
+      ),
+    );
   }
 
   async removeName(villageId: string, nameId: string, actorId: string) {
@@ -491,8 +566,10 @@ export class VillagesService {
     return { data, total: rows[0].total };
   }
 
-  private async getVillageOrThrow(id: string) {
-    const village = await this.prisma.village.findUnique({ where: { id } });
+  private async getVillageOrThrow(id: string, publicOnly = false) {
+    const village = await this.prisma.village.findUnique({
+      where: { id, ...(publicOnly ? PUBLIC_VILLAGE_WHERE : {}) },
+    });
     if (!village) {
       throw new NotFoundException(`Village ${id} not found`);
     }

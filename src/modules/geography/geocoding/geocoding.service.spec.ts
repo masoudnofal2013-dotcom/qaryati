@@ -36,6 +36,44 @@ describe('GeocodingService', () => {
     await expect(service.geocode('Beitin')).resolves.toEqual(result);
   });
 
+  it('caches a found location for 7 days', async () => {
+    cache.get.mockResolvedValue(null);
+    provider.geocode.mockResolvedValue(result);
+
+    await service.geocode('Beitin');
+
+    expect(cache.set).toHaveBeenCalledWith(
+      'geocode:v1:beitin',
+      JSON.stringify(result),
+      7 * 24 * 60 * 60,
+    );
+  });
+
+  it('uses the same cache key regardless of case and surrounding spaces', async () => {
+    cache.get.mockResolvedValue(null);
+    provider.geocode.mockResolvedValue(result);
+
+    await service.geocode('  BEITIN ');
+    await service.geocode('beitin');
+
+    expect(cache.get).toHaveBeenNthCalledWith(1, 'geocode:v1:beitin');
+    expect(cache.get).toHaveBeenNthCalledWith(2, 'geocode:v1:beitin');
+  });
+
+  it('returns a cached "not found" without calling the provider', async () => {
+    cache.get.mockResolvedValue('null');
+    await expect(service.geocode('nowhere')).resolves.toBeNull();
+    expect(provider.geocode).not.toHaveBeenCalled();
+  });
+
+  it('does not cache provider failures, so the next request tries again', async () => {
+    cache.get.mockResolvedValue(null);
+    provider.geocode.mockRejectedValue(new ExternalServiceError('down'));
+
+    await expect(service.geocode('Beitin')).rejects.toBeInstanceOf(ExternalServiceError);
+    expect(cache.set).not.toHaveBeenCalled();
+  });
+
   it('passes provider failures to the caller', async () => {
     cache.get.mockResolvedValue(null);
     provider.geocode.mockRejectedValue(new ExternalServiceError('down'));
