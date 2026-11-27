@@ -1,4 +1,4 @@
-﻿import { Req } from '@nestjs/common';
+import { Req } from '@nestjs/common';
 import { Public } from '../../common/decorators/public.decorator';
 import { canReadUnverified, type ContentRequest } from '../../common/content-access';
 
@@ -6,8 +6,7 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { Role } from '../../generated/prisma/client';
 
 import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
-// TODO: replace with the shared current-user decorator from the auth module.
-import { ActorId } from '../population/actor-id.decorator';
+import { ActorId } from '../../common/decorators/actor-id.decorator';
 import { CreateHistoricalEventDto } from './dto/create-historical-event.dto';
 import { QueryHistoricalEventsDto } from './dto/query-historical-events.dto';
 import {
@@ -17,12 +16,12 @@ import {
 import { UpdateHistoricalEventDto } from './dto/update-historical-event.dto';
 import { HistoryService } from './history.service';
 
-// TODO: add the role guards from the auth module once it is merged:
-//   POST   .../events           -> CONTRIBUTOR, EDITOR, ADMIN
-//   PATCH  events/:id           -> CONTRIBUTOR (own event), EDITOR, ADMIN
-//   PATCH  events/:id/verify    -> EDITOR, ADMIN
-//   PATCH  events/:id/reject    -> EDITOR, ADMIN
-//   GET    (all)                -> public
+// Access rules (enforced by the global JwtAuthGuard + RolesGuard, tested in
+// history.permissions.spec.ts):
+//   POST   villages/:villageId/events  -> ADMIN, EDITOR, CONTRIBUTOR
+//   PATCH  events/:id                  -> ADMIN, EDITOR
+//   PATCH  events/:id/verify|reject    -> ADMIN, EDITOR (never the author)
+//   GET    (all)                       -> public; visitors and contributors see verified data only
 @Controller()
 export class HistoryController {
   constructor(private readonly historyService: HistoryService) {}
@@ -70,7 +69,7 @@ export class HistoryController {
     @Body() dto: VerifyHistoricalEventDto,
     @ActorId() reviewerId: string,
   ) {
-    return this.historyService.verify(id, reviewerId, dto.note);
+    return this.historyService.verify(id, reviewerId, dto.note, dto.expectedUpdatedAt);
   }
 
   @Roles(Role.ADMIN, Role.EDITOR)
@@ -80,7 +79,7 @@ export class HistoryController {
     @Body() dto: RejectHistoricalEventDto,
     @ActorId() reviewerId: string,
   ) {
-    return this.historyService.reject(id, reviewerId, dto.note);
+    return this.historyService.reject(id, reviewerId, dto.note, dto.expectedUpdatedAt);
   }
 }
 

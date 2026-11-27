@@ -1,4 +1,4 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 
 import { Test } from '@nestjs/testing';
 
@@ -30,6 +30,7 @@ describe('SourcesService', () => {
     },
     auditLog: {
       create: jest.fn(),
+      findFirst: jest.fn(),
     },
   };
 
@@ -336,5 +337,29 @@ describe('SourcesService', () => {
         before: source,
       }),
     });
+  });
+  // Four-eyes and stale-review protection
+
+  it('does not let the creator or last editor of a source review it', async () => {
+    prisma.source.findUnique.mockResolvedValue(source);
+    prisma.auditLog.findFirst.mockResolvedValue({ id: 'audit-create' });
+
+    await expect(service.verify(source.id, actorId)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.source.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('refuses a review when the source changed after the reviewer loaded it', async () => {
+    const loadedAt = '2026-11-26T10:00:00.000Z';
+    prisma.source.findUnique.mockResolvedValue(source); // still PENDING
+    prisma.source.updateMany.mockResolvedValue({ count: 0 });
+
+    await expect(service.reject(source.id, actorId, 'Unreliable', loadedAt)).rejects.toThrow(
+      /changed after you loaded it/,
+    );
+    expect(prisma.source.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: source.id, status: VerificationStatus.PENDING, updatedAt: new Date(loadedAt) },
+      }),
+    );
   });
 });

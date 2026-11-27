@@ -1,4 +1,4 @@
-﻿import {
+import {
   Body,
   Controller,
   Delete,
@@ -78,7 +78,7 @@ export class SourcesController {
     @Body() dto: VerifySourceDto,
     @ActorId() actorId: string,
   ) {
-    return this.sourcesService.verify(id, actorId, dto.note);
+    return this.sourcesService.verify(id, actorId, dto.note, dto.expectedUpdatedAt);
   }
 
   @Roles(Role.ADMIN, Role.EDITOR)
@@ -88,7 +88,7 @@ export class SourcesController {
     @Body() dto: RejectSourceDto,
     @ActorId() actorId: string,
   ) {
-    return this.sourcesService.reject(id, actorId, dto.note);
+    return this.sourcesService.reject(id, actorId, dto.note, dto.expectedUpdatedAt);
   }
 
   @Roles(Role.ADMIN)

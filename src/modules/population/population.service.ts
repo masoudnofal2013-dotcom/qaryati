@@ -1,4 +1,4 @@
-﻿import { writeAudit } from '../audit/audit.service';
+import { writeAudit } from '../audit/audit.service';
 import {
   ConflictException,
   ForbiddenException,
@@ -12,6 +12,15 @@ import {
   VerificationStatus,
 } from '../../generated/prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import {
+  PUBLIC_REQUIRED_SOURCE_WHERE,
+  PUBLIC_VILLAGE_WHERE,
+} from '../../common/public-content-filters';
+import {
+  assertNotAuthor,
+  expectedVersion,
+  STALE_REVIEW_MESSAGE,
+} from '../../common/review-rules';
 import { CreatePopulationRecordDto } from './dto/create-population-record.dto';
 import { QueryPopulationDto } from './dto/query-population.dto';
 import { UpdatePopulationRecordDto } from './dto/update-population-record.dto';
@@ -28,10 +37,22 @@ export interface GovernoratePopulationRow {
   governorateId: string;
   nameAr: string;
   nameEn: string | null;
+  /** Public villages that have at least one verified record. */
   villagesWithData: number;
-  totalPopulation: number;
+  /** Villages whose latest verified year has different values from different sources. */
+  villagesWithConflict: number;
+  /** Sum using the lowest verified value of each village's latest year. */
+  totalPopulationMin: number;
+  /** Sum using the highest verified value; equals the min when there are no conflicts. */
+  totalPopulationMax: number;
   latestYear: number | null;
 }
+
+/** Filter for records a visitor may see: verified, with a verified source and a public village. */
+const PUBLIC_RECORD_WHERE = {
+  ...PUBLIC_REQUIRED_SOURCE_WHERE,
+  village: { is: PUBLIC_VILLAGE_WHERE },
+} satisfies Prisma.PopulationRecordWhereInput;
 
 @Injectable()
 export class PopulationService {
@@ -76,18 +97,14 @@ export class PopulationService {
     query: QueryPopulationDto,
     verifiedOnly = false,
   ) {
-    await this.ensureVillageExists(villageId);
+    // Visitors get 404 for a village that is not public, instead of an empty list
+    // that would reveal the village exists.
+    await this.ensureVillageExists(villageId, verifiedOnly);
 
     const records = await this.prisma.populationRecord.findMany({
       where: {
         villageId,
-        status: verifiedOnly ? VerificationStatus.VERIFIED : query.status,
-        ...(verifiedOnly
-          ? {
-              village: { is: { status: VerificationStatus.VERIFIED } },
-              source: { is: { status: VerificationStatus.VERIFIED } },
-            }
-          : {}),
+        ...(verifiedOnly ? PUBLIC_RECORD_WHERE : { status: query.status }),
         year: { gte: query.fromYear, lte: query.toYear },
       },
       include: RECORD_INCLUDE,
@@ -114,16 +131,7 @@ export class PopulationService {
 
   async findOne(id: string, verifiedOnly = false) {
     const record = await this.prisma.populationRecord.findUnique({
-      where: {
-        id,
-        ...(verifiedOnly
-          ? {
-              status: VerificationStatus.VERIFIED,
-              village: { is: { status: VerificationStatus.VERIFIED } },
-              source: { is: { status: VerificationStatus.VERIFIED } },
-            }
-          : {}),
-      },
+      where: { id, ...(verifiedOnly ? PUBLIC_RECORD_WHERE : {}) },
       include: RECORD_INCLUDE,
     });
     if (!record) {
@@ -145,9 +153,19 @@ export class PopulationService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
-        const updated = await tx.populationRecord.update({
-          where: { id },
+        // Conditional write: if an editor reviewed the record after we read it,
+        // nothing is changed, so a verified record can never be edited.
+        const { count } = await tx.populationRecord.updateMany({
+          where: { id, status: VerificationStatus.PENDING },
           data: dto,
+        });
+        if (count === 0) {
+          throw new ConflictException(
+            'The record was reviewed while you were editing it. Reload it and submit a new record if needed.',
+          );
+        }
+        const updated = await tx.populationRecord.findUniqueOrThrow({
+          where: { id },
           include: RECORD_INCLUDE,
         });
         await this.writeAudit(
@@ -165,40 +183,66 @@ export class PopulationService {
     }
   }
 
-  verify(id: string, reviewerId: string, note?: string) {
-    return this.review(id, VerificationStatus.VERIFIED, reviewerId, note);
+  verify(id: string, reviewerId: string, note?: string, expectedUpdatedAt?: string) {
+    return this.review(id, VerificationStatus.VERIFIED, reviewerId, note, expectedUpdatedAt);
   }
 
-  reject(id: string, reviewerId: string, note: string) {
-    return this.review(id, VerificationStatus.REJECTED, reviewerId, note);
+  reject(id: string, reviewerId: string, note: string, expectedUpdatedAt?: string) {
+    return this.review(id, VerificationStatus.REJECTED, reviewerId, note, expectedUpdatedAt);
   }
 
-  /** Raw SQL report: latest verified population per village, summed per governorate. */
+  /**
+   * Raw SQL report per governorate, using only public data (verified records with a
+   * verified source, in public villages).
+   *
+   * For each village the latest verified year is used. If verified sources disagree for
+   * that year, the report does not silently pick one: it returns a min/max range and
+   * counts the village in `villagesWithConflict`.
+   */
   populationByGovernorate() {
     return this.prisma.$queryRaw<GovernoratePopulationRow[]>`
-      SELECT
-        g."id"                                  AS "governorateId",
-        g."nameAr"                              AS "nameAr",
-        g."nameEn"                              AS "nameEn",
-        COUNT(latest."villageId")::int          AS "villagesWithData",
-        COALESCE(SUM(latest."population"), 0)::int AS "totalPopulation",
-        MAX(latest."year")                      AS "latestYear"
-      FROM "Governorate" g
-      LEFT JOIN "Village" v ON v."governorateId" = g."id" AND v."status" = 'VERIFIED'
-      LEFT JOIN (
-        SELECT DISTINCT ON (pr."villageId")
-          pr."villageId", pr."population", pr."year"
+      WITH public_villages AS (
+        SELECT v."id", v."governorateId"
+        FROM "Village" v
+        LEFT JOIN "Source" hs ON hs."id" = v."historySourceId"
+        WHERE v."status" = 'VERIFIED'
+          AND (v."historySourceId" IS NULL OR hs."status" = 'VERIFIED')
+      ),
+      verified_records AS (
+        SELECT pr."villageId", pr."year", pr."population"
         FROM "PopulationRecord" pr
+        JOIN "Source" s ON s."id" = pr."sourceId" AND s."status" = 'VERIFIED'
+        JOIN public_villages pv ON pv."id" = pr."villageId"
         WHERE pr."status" = 'VERIFIED'
-          AND EXISTS (
-            SELECT 1 FROM "Source" s
-            WHERE s."id" = pr."sourceId"
-              AND s."status" = 'VERIFIED'
-          )
-        ORDER BY pr."villageId", pr."year" DESC, pr."reviewedAt" DESC
-      ) latest ON latest."villageId" = v."id"
+      ),
+      latest_year AS (
+        SELECT "villageId", MAX("year") AS "year"
+        FROM verified_records
+        GROUP BY "villageId"
+      ),
+      latest AS (
+        SELECT r."villageId", r."year",
+               MIN(r."population") AS "minPopulation",
+               MAX(r."population") AS "maxPopulation"
+        FROM verified_records r
+        JOIN latest_year ly ON ly."villageId" = r."villageId" AND ly."year" = r."year"
+        GROUP BY r."villageId", r."year"
+      )
+      SELECT
+        g."id"                                                         AS "governorateId",
+        g."nameAr"                                                     AS "nameAr",
+        g."nameEn"                                                     AS "nameEn",
+        COUNT(l."villageId")::int                                      AS "villagesWithData",
+        (COUNT(l."villageId") FILTER (
+          WHERE l."minPopulation" <> l."maxPopulation"))::int          AS "villagesWithConflict",
+        COALESCE(SUM(l."minPopulation"), 0)::int                       AS "totalPopulationMin",
+        COALESCE(SUM(l."maxPopulation"), 0)::int                       AS "totalPopulationMax",
+        MAX(l."year")                                                  AS "latestYear"
+      FROM "Governorate" g
+      LEFT JOIN public_villages pv ON pv."governorateId" = g."id"
+      LEFT JOIN latest l ON l."villageId" = pv."id"
       GROUP BY g."id", g."nameAr", g."nameEn"
-      ORDER BY "totalPopulation" DESC
+      ORDER BY "totalPopulationMax" DESC, g."nameAr"
     `;
   }
 
@@ -207,6 +251,7 @@ export class PopulationService {
     status: VerificationStatus,
     reviewerId: string,
     note?: string,
+    expectedUpdatedAt?: string,
   ) {
     const existing = await this.findOne(id);
     if (existing.submittedById === reviewerId) {
@@ -214,9 +259,13 @@ export class PopulationService {
     }
 
     return this.prisma.$transaction(async (tx) => {
-      // Conditional update: if two editors review at the same moment, only one succeeds.
+      // Also blocks an editor who changed the record from approving their own change.
+      await assertNotAuthor(tx, ENTITY_TYPE, id, reviewerId);
+
+      // Conditional update: only one of two concurrent reviews succeeds, and the review
+      // fails if the record changed since the reviewer loaded it (expectedUpdatedAt).
       const { count } = await tx.populationRecord.updateMany({
-        where: { id, status: VerificationStatus.PENDING },
+        where: { id, status: VerificationStatus.PENDING, ...expectedVersion(expectedUpdatedAt) },
         data: {
           status,
           reviewedById: reviewerId,
@@ -225,7 +274,15 @@ export class PopulationService {
         },
       });
       if (count === 0) {
-        throw new ConflictException('Only pending records can be reviewed');
+        const current = await tx.populationRecord.findUnique({
+          where: { id },
+          select: { status: true },
+        });
+        throw new ConflictException(
+          current?.status === VerificationStatus.PENDING
+            ? STALE_REVIEW_MESSAGE
+            : 'Only pending records can be reviewed',
+        );
       }
 
       const updated = await tx.populationRecord.findUniqueOrThrow({
@@ -241,9 +298,9 @@ export class PopulationService {
     });
   }
 
-  private async ensureVillageExists(villageId: string) {
+  private async ensureVillageExists(villageId: string, publicOnly = false) {
     const village = await this.prisma.village.findUnique({
-      where: { id: villageId },
+      where: { id: villageId, ...(publicOnly ? PUBLIC_VILLAGE_WHERE : {}) },
       select: { id: true },
     });
     if (!village) {
@@ -266,7 +323,6 @@ export class PopulationService {
     }
   }
 
-  // TODO: switch to the shared AuditService once it supports running inside a transaction.
   private writeAudit(
     tx: Prisma.TransactionClient,
     actorId: string,

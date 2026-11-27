@@ -1,4 +1,4 @@
-﻿import { Req } from '@nestjs/common';
+import { Req } from '@nestjs/common';
 import { Public } from '../../common/decorators/public.decorator';
 import {
   canReadUnverified,
@@ -29,12 +29,12 @@ import { UpdatePopulationRecordDto } from './dto/update-population-record.dto';
 import { PopulationService } from './population.service';
 
 import { publicPopulationRecord } from './public-population';
-// TODO: add the role guards from the auth module once it is merged:
-//   POST   .../population           -> CONTRIBUTOR, EDITOR, ADMIN
-//   PATCH  population/:id           -> CONTRIBUTOR (own record), EDITOR, ADMIN
-//   PATCH  population/:id/verify    -> EDITOR, ADMIN
-//   PATCH  population/:id/reject    -> EDITOR, ADMIN
-//   GET    (all)                    -> public
+// Access rules (enforced by the global JwtAuthGuard + RolesGuard, tested in
+// population.permissions.spec.ts):
+//   POST   villages/:villageId/population  -> ADMIN, EDITOR, CONTRIBUTOR
+//   PATCH  population/:id                  -> ADMIN, EDITOR
+//   PATCH  population/:id/verify|reject    -> ADMIN, EDITOR (never the author)
+//   GET    (all)                           -> public; visitors and contributors see verified data only
 @Controller()
 export class PopulationController {
   constructor(private readonly populationService: PopulationService) {}
@@ -114,7 +114,7 @@ export class PopulationController {
     @Body() dto: VerifyPopulationRecordDto,
     @ActorId() reviewerId: string,
   ) {
-    return this.populationService.verify(id, reviewerId, dto.note);
+    return this.populationService.verify(id, reviewerId, dto.note, dto.expectedUpdatedAt);
   }
 
   @Roles(Role.ADMIN, Role.EDITOR)
@@ -124,6 +124,6 @@ export class PopulationController {
     @Body() dto: RejectPopulationRecordDto,
     @ActorId() reviewerId: string,
   ) {
-    return this.populationService.reject(id, reviewerId, dto.note);
+    return this.populationService.reject(id, reviewerId, dto.note, dto.expectedUpdatedAt);
   }
 }
