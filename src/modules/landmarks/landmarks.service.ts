@@ -2,7 +2,8 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { AuditAction, Landmark, VerificationStatus } from '../../generated/prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { Paginated, toPaginated } from '../../common/pagination-query.dto';
-import { assertCoordinatesPair, notPendingConflict, PUBLIC_VILLAGE_CONTENT_WHERE, reviewAuditAction, selfReviewForbidden, villageNotFound } from '../../common/village-content.rules';
+import { assertNotAuthor } from '../../common/review-rules';
+import { assertCoordinatesPair, notPendingConflict, PUBLIC_VILLAGE_CONTENT_WHERE, reviewAuditAction, villageNotFound } from '../../common/village-content.rules';
 import { CreateLandmarkDto } from './dto/create-landmark.dto';
 import { LandmarkQueryDto } from './dto/landmark-query.dto';
 import { UpdateLandmarkDto } from './dto/update-landmark.dto';
@@ -82,11 +83,15 @@ export class LandmarksService {
     return this.review(id, VerificationStatus.REJECTED, actorId, note);
   }
 
-  /** Status change and its audit entry are written together or not at all. */
+  /**
+   * Status change and its audit entry are written together or not at all.
+   * Four-eyes rule (shared with population, history, sources and villages): whoever created
+   * or edited the item cannot review it — authorship is read from the audit log.
+   */
   private async review(id: string, status: VerificationStatus, actorId: string, note?: string): Promise<Landmark> {
     const before = await this.getById(id);
-    if ((await this.repo.creatorId(id)) === actorId) throw selfReviewForbidden(LABEL);
     return this.repo.transaction(async (tx) => {
+      await assertNotAuthor(tx, ENTITY_TYPE, id, actorId);
       if ((await this.repo.setStatusIfPending(id, status, tx)) === 0) throw notPendingConflict(LABEL);
       const after = await this.repo.findById(id, false, tx);
       if (!after) throw this.notFound(id);

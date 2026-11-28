@@ -1,48 +1,53 @@
 # ADR: Composite index for landmark listing
 
-- **Status:** Accepted (verified by measurement; schema change pending team PR)
-- **Date:** 2026-11-24
-- **Author:** Member 4
-- **Related:** `docs/performance-report.md`, `k6/read-landmarks.js`
+- **Status:** Accepted — implemented in migration `20261128120000_landmark_composite_index`
+- **Date:** 2026-11-28
+- **Author:** Member 4 · schema change agreed with Member 1
+- **Related:** `docs/performance-report.md`, `k6/read-landmarks.js`, `k6/write-landmarks.js`
 
 ## Context
 
-`GET /api/v1/villages/:villageId/landmarks` returns VERIFIED landmarks of one village, sorted by name and
-paginated. With 40,000 landmarks per village, the k6 read scenario (50 VUs) measured
-**p95 = 701.51 ms** — above the 500 ms target.
+`GET /api/v1/villages/:villageId/landmarks` returns the landmarks of one village filtered by `status`
+(anonymous users always get VERIFIED), sorted by `name` and paginated. With 40,000 landmarks per village, the
+k6 read scenario showed this endpoint as the slowest request: **p95 = 107.17 ms**, 2.6× slower than village
+search.
 
-`EXPLAIN ANALYZE` showed the cause: the only index is on `villageId`, so PostgreSQL reads all 40,002 rows of
-the village, removes 20,002 by the `status` filter in memory, and sorts 20,000 rows to return 20
-(**169.9 ms** per query).
+`EXPLAIN ANALYZE` showed why. The only index was `Landmark_villageId_idx` (`villageId` alone), so PostgreSQL
+read every landmark of the village, removed ~20,000 rows by the `status` filter in memory and sorted ~20,000
+rows to return 20 (**91.37 ms** per query). The cost grows with the size of the village.
 
 ## Options considered
 
 | Option | Pros | Cons |
 |---|---|---|
-| **A. Composite index `(villageId, status, name)`** | Removes both the filter and the sort; rows come pre-ordered and the scan stops at `LIMIT`; transparent to the code | Extra index size; slightly slower inserts/updates on `Landmark` |
-| B. Cache the list in Redis | Very fast on repeated pages | Must be invalidated on every create/update/delete/verify; does not help the first request or rare filter combinations; adds stale-data risk to data that goes through verification |
-| C. Index on `(villageId, status)` only | Removes the filter | Still sorts 20,000 rows per request |
-| D. Do nothing / larger hardware | No work | Cost grows with data size; does not fix the cause |
+| **A. Composite index `(villageId, status, name)` replacing `(villageId)`** | Removes both the filter and the sort; rows come pre-ordered and the scan stops at `LIMIT`; no code change; no cache to invalidate | Larger index entries than a single column |
+| B. Add the composite index and keep `(villageId)` | Same read gain | Two indexes with the same leading column — the old one becomes redundant and only adds write cost |
+| C. Cache the list in Redis | Very fast on repeated pages | Must be invalidated on every create, update, delete, verify and reject; stale-data risk on content that goes through review; does not help the first request or rare filter combinations |
+| D. Index `(villageId, status)` only | Removes the filter | Still sorts ~20,000 rows per request |
 
 ## Decision
 
-**Option A.** It targets the measured root cause directly, needs no application-code change and no cache
-invalidation logic. The column order follows the query: the two equality conditions first
-(`villageId`, `status`), then the sort key (`name`).
-
-Implemented with Prisma on the `Landmark` model:
+**Option A.** It targets the measured root cause directly. Column order follows the query: the two equality
+conditions first (`villageId`, `status`), then the sort key (`name`). Because `villageId` is the leading
+column, the new index also serves every query the old one served, so the old index is dropped instead of
+kept as a duplicate.
 
 ```prisma
-@@index([villageId, status, name])
+model Landmark {
+  // …
+  @@index([villageId, status, name])
+}
 ```
 
 ## Consequences
 
-- **Measured gain (same data, same script):** p95 701.51 → 140.53 ms (−80 %), average 254.65 → 42.93 ms
-  (−83 %), throughput 47.6 → 74.5 req/s (+56 %), error rate 0 % in both runs. Single query 169.9 → 2.2 ms.
-- **Cost:** one more index to maintain on writes. Measured with the write scenario at 20 create+update/s
-  with the index in place: create p95 25.86 ms, update p95 17.33 ms, 0 % errors — no write problem.
-- The existing single-column `villageId` index becomes redundant for this query (the composite index has
-  `villageId` as its leading column); removing it can be considered later, after checking other queries.
-- The same pattern applies to `HeritageItem`, `EconomicActivity` and `PublicFacility` if their data grows;
-  not applied now because there is no measurement showing a problem there.
+Measured with the same data, scripts and load (fixed arrival rate under the 1200 req/min rate limit):
+
+- **Landmark list:** p95 107.17 → **31.49 ms (−71 %)**, average 59.42 → 21.80 ms (−63 %).
+- **Query:** 91.37 → **6.99 ms** (index scan of 20 rows, no filter, no sort).
+- **Whole read scenario:** p95 69.42 → 40.26 ms (−42 %); village search unchanged (41.52 → 42.05 ms), which
+  confirms the gain comes from this index.
+- **Writes:** no regression — create p95 56.06 → 54.38 ms, update p95 34.33 → 32.60 ms, 0 % errors — because
+  one index was replaced, not added.
+- The same pattern can be applied to `HeritageItem`, `EconomicActivity` and `PublicFacility` if their data
+  grows; not applied now because no measurement shows a problem there.

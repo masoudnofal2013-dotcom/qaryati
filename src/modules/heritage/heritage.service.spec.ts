@@ -6,12 +6,14 @@ import { HeritageService } from './heritage.service';
 describe('HeritageService', () => {
   const villageId = '11111111-1111-1111-1111-111111111111';
   const actor = '22222222-2222-2222-2222-222222222222';
-  const tx = { tx: true };
+  let tx: { auditLog: { findFirst: jest.Mock } };
   let repo: Record<string, jest.Mock>;
   let audit: { log: jest.Mock };
   let service: HeritageService;
 
   beforeEach(() => {
+    // The four-eyes check reads the audit log through the transaction client.
+    tx = { auditLog: { findFirst: jest.fn().mockResolvedValue(null) } };
     repo = {
       transaction: jest.fn().mockImplementation((fn) => fn(tx)),
       villageExists: jest.fn().mockResolvedValue(true),
@@ -21,7 +23,6 @@ describe('HeritageService', () => {
       update: jest.fn().mockImplementation(async (id, data) => ({ id, ...data })),
       delete: jest.fn().mockResolvedValue({}),
       setStatusIfPending: jest.fn().mockResolvedValue(1),
-      creatorId: jest.fn().mockResolvedValue('33333333-3333-3333-3333-333333333333'),
     };
     audit = { log: jest.fn().mockResolvedValue(undefined) };
     service = new HeritageService(repo as any, audit as any);
@@ -104,11 +105,14 @@ describe('HeritageService', () => {
     expect(audit.log).toHaveBeenCalledWith(tx, expect.objectContaining({ action: AuditAction.REJECT }));
   });
 
-  it('forbids reviewing an item you submitted yourself', async () => {
+  it('forbids reviewing an item you created or edited (four-eyes rule)', async () => {
     repo.findById.mockResolvedValue({ id: 'x-1', status: VerificationStatus.PENDING });
-    repo.creatorId.mockResolvedValue(actor);
+    tx.auditLog.findFirst.mockResolvedValue({ id: 'audit-1' });
     await expect(service.verify('x-1', actor)).rejects.toBeInstanceOf(ForbiddenException);
     await expect(service.reject('x-1', actor, 'no')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(tx.auditLog.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ entityType: 'HeritageItem', entityId: 'x-1', actorId: actor }),
+    }));
     expect(repo.setStatusIfPending).not.toHaveBeenCalled();
     expect(audit.log).not.toHaveBeenCalled();
   });

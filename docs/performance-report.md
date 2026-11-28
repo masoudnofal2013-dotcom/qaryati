@@ -1,156 +1,164 @@
 # Performance & Load Testing Report
 
-**Owner:** Member 4 · **Tool:** k6 v2.4.0 · **Scope (this round):** village landmarks endpoints
+**Owner:** Member 4 · **Tool:** k6 v2.4.0 · **Branch:** `feature/content-swagger-performance` (based on `feature/final-integration`)
 
-> Status: the read scenario has a full before/after cycle; the write scenario has a measured run with the
-> new index in place. The authenticated login step and the village-search scenario will be added when the
-> Auth and Villages modules are merged (see §8).
+This report follows one evidence-based cycle: measure → find the bottleneck → apply one optimization →
+measure again under exactly the same conditions.
 
 ## 1. Test environment
 
 | Item | Value |
 |---|---|
-| Machine | Windows 10 laptop (local), HP — CPU/RAM: TODO |
-| Application | NestJS 12, run locally with `npm run start:dev` |
+| Machine | Windows 10 laptop (local, HP) — CPU/RAM: Intel Core i3-8130U @ 2.20GHz, 4 GB RAM |
+| Application | NestJS 12, `npm run start:dev`, full final-integration code: JWT guards, audit log, unified errors, request ID, Redis rate limiting |
 | Database | PostgreSQL 17 (Docker, `postgres:17-alpine`) |
-| Cache | Redis 7.4 (Docker) — not used by the tested endpoints |
-| Dataset | Seed data + **200,000 generated landmarks** (40,000 per test village, 50% VERIFIED / 50% PENDING), created with `k6/perf-seed.sql` |
+| Cache / rate limit | Redis 7.4 (Docker) |
+| Dataset | Demo seed + **160,000 generated landmarks**: 40,000 on each of the 4 VERIFIED demo villages, 50 % VERIFIED / 50 % PENDING (`k6/perf-seed.sql`) |
 
-Both runs (before and after) used the same machine, the same dataset and the same script, so the
-numbers are directly comparable. Absolute values on a laptop are not production numbers; the
-**relative difference** is what this report relies on.
+**Same conditions for every run.** `perf-seed.sql` deletes earlier generated rows and rebuilds the same
+dataset; it was run before each read scenario. Before and after runs used the same machine, data, scripts
+and load profile; the only change between them is the index migration. Absolute values on a laptop are not
+production numbers — the **relative difference** is what this report relies on.
 
-## 2. Scenarios
+## 2. Scenarios and load profile
 
-| Scenario | Script | Load profile | Requests per iteration |
+The API allows **1200 requests/min per IP** (10/min for login + register). Both scenarios use a **fixed
+arrival rate below that limit**, so the runs measure the API and not the rate limiter, and before/after
+runs send exactly the same traffic. Runs were separated by at least 60 s (one rate-limit window).
+
+| Scenario | Script | Load | Requests per iteration |
 |---|---|---|---|
-| Read-heavy | `k6/read-landmarks.js` | ramping VUs: 0→20 (20s) → 50 (1m) → 0 (20s) | `GET /villages/:id/landmarks?sortBy=name` · `GET /villages/:id/landmarks?type=…&sortBy=createdAt&order=desc&page=1..5` · `GET /landmarks/:id` |
-| Write-oriented | `k6/write-landmarks.js` | constant 20 req/s for 1 min | `POST /villages/:id/landmarks` → `PATCH /landmarks/:id` |
+| Read-heavy (public) | `k6/read-landmarks.js` | 3 it/s for 2 min → 15 req/s (900/min) | `GET /villages?search=…` · `GET /villages/:id` · `GET /villages/:id/landmarks?sortBy=name` · `GET /villages/:id/landmarks?type=…&sortBy=createdAt&order=desc&page=1..5` · `GET /landmarks/:id` |
+| Write-oriented (JWT) | `k6/write-landmarks.js` | 8 it/s for 1 min → 16 req/s (960/min) | login once in `setup()` (editor) · `POST /villages/:id/landmarks` (checked: `201` and `status = PENDING`) · `PATCH /landmarks/:id` |
 
-Threshold used as the target: **p95 < 500 ms** and **error rate < 1 %**.
+Targets: **p95 < 500 ms** (read), **p95 < 800 ms** (create/update), **error rate < 1 %**, **checks > 99 %**.
 
-## 3. Baseline results (before)
+## 3. Baseline (before)
 
-Read-heavy scenario — `k6/results/read-before.json`
+Results: `k6/results/read-before.json`, `k6/results/write-before.json`
 
-| Metric | Value |
-|---|---|
-| Average response time | **254.65 ms** |
-| Median | 183.39 ms |
-| p90 | 607.97 ms |
-| **p95** | **701.51 ms** ❌ (target < 500 ms — threshold crossed) |
-| Max | 1.33 s |
-| Throughput | **47.6 req/s** (4,812 requests) |
-| Error rate | **0.00 %** |
+| Metric | Read — all requests | Read — `landmarks_list` | Read — `villages_search` | Write — all | Write — create | Write — update |
+|---|---|---|---|---|---|---|
+| Average | 36.37 ms | **59.42 ms** | 25.86 ms | 31.67 ms | 37.27 ms | 24.49 ms |
+| Median | 36.99 ms | 51.15 ms | 22.17 ms | 25.14 ms | 31.02 ms | 23.64 ms |
+| p90 | 57.27 ms | 77.59 ms | 39.37 ms | 47.59 ms | 52.25 ms | 30.03 ms |
+| **p95** | 69.42 ms | **107.17 ms** | 41.52 ms | 53.17 ms | 56.06 ms | 34.33 ms |
+| Max | 703.15 ms | 295.28 ms | 235.17 ms | 685.30 ms | 287.50 ms | 67.24 ms |
+| Throughput | 14.93 req/s (1,806) | | | 15.83 req/s (964) | | |
+| Error rate | 0.00 % | | | 0.00 % | | |
+
+All thresholds passed — at this load the API is not overloaded. But the per-endpoint tags show the
+bottleneck clearly: **the landmark list is the slowest request in the read scenario**, 2.6× slower than
+village search at p95, and it is the request whose cost grows with the amount of data.
 
 ## 4. Bottleneck identification
 
-The response time grew with the number of landmarks per village, so the database query was the first
-suspect. `EXPLAIN ANALYZE` on the default listing query:
+Existing indexes on `Landmark` (`pg_indexes`):
+
+```
+Landmark_pkey          UNIQUE btree (id)
+Landmark_villageId_idx        btree ("villageId")
+```
+
+`EXPLAIN ANALYZE` of the default list query (one village, public view):
 
 ```sql
 SELECT * FROM "Landmark"
-WHERE "villageId" = '…065' AND status = 'VERIFIED'
-ORDER BY name ASC LIMIT 20;
+WHERE "villageId" = <verified village> AND status = 'VERIFIED'
+ORDER BY name LIMIT 20;
 ```
 
 ```
-Limit (actual time=169.295..169.316 rows=20)
+Limit (actual time=90.896..90.900 rows=20)
   -> Sort  Sort Key: name  Sort Method: top-N heapsort
-     -> Bitmap Heap Scan on "Landmark" (rows=20000)
+     -> Index Scan using "Landmark_villageId_idx" (rows=20000)
           Filter: (status = 'VERIFIED')
-          Rows Removed by Filter: 20002
-          -> Bitmap Index Scan on "Landmark_villageId_idx" (rows=40002)
-Execution Time: 169.885 ms
+          Rows Removed by Filter: 20113
+Execution Time: 91.366 ms
 ```
 
-**Root cause.** The only usable index is `Landmark_villageId_idx` (single column). To return 20 rows,
-PostgreSQL:
-
-1. reads **all 40,002** landmarks of the village through that index,
-2. discards **20,002** of them in memory because the `status` filter is not in the index,
-3. **sorts the remaining 20,000** rows by `name`,
-4. keeps the first 20.
-
-The work is proportional to the size of the village, not to the page size, and it is repeated for
-every request — under 50 concurrent users this becomes the 700 ms p95.
+**Root cause.** Only `villageId` is indexed. To return 20 rows PostgreSQL reads all ~40,000 landmarks of the
+village, discards ~20,000 in memory because `status` is not in the index, sorts the remaining 20,000 by
+`name`, and keeps 20. The cost is proportional to the size of the village, not to the page size, and it is
+paid on every request.
 
 ## 5. Optimization applied
 
-**Composite B-tree index on `(villageId, status, name)`** — the same column order as the query:
-equality on `villageId`, equality on `status`, then the sort key `name`.
+One change: **composite B-tree index `(villageId, status, name)`** on `Landmark` — the same order as the
+query: equality on `villageId`, equality on `status`, then the sort key `name`.
 
-The hypothesis was verified first directly on the local database (no schema change):
+- Prisma: `@@index([villageId, status, name])` replaces `@@index([villageId])`.
+- Migration: `prisma/migrations/20261128120000_landmark_composite_index/migration.sql`.
+- **No duplicate index:** the new index has `villageId` as its leading column, so it serves every query the
+  old single-column index served. Keeping both would only add write cost, so the migration drops the old one.
+  After the migration `pg_indexes` shows only `Landmark_pkey` and `Landmark_villageId_status_name_idx`.
+- Agreed with Member 1 before changing the schema (team rule). Decision record:
+  `docs/adr/ADR-landmarks-composite-index.md`.
 
-```sql
-CREATE INDEX test_landmark_idx ON "Landmark" ("villageId", status, name);
+`EXPLAIN ANALYZE` after the migration:
+
+```
+Limit (actual time=4.403..6.270 rows=20)
+  -> Index Scan using "Landmark_villageId_status_name_idx" (rows=20)
+       Index Cond: (("villageId" = …) AND (status = 'VERIFIED'))
+Execution Time: 6.988 ms
 ```
 
-```
-Limit (actual time=1.130..1.589 rows=20)
-  -> Index Scan using test_landmark_idx on "Landmark" (rows=20)
-       Index Cond: ("villageId" = '…065' AND status = 'VERIFIED')
-Execution Time: 2.225 ms
-```
-
-No filter step, no sort step: the index already returns the rows in `name` order, and PostgreSQL stops
-after 20. Single query: **169.9 ms → 2.2 ms (~76× faster)**.
-
-It is made permanent through Prisma (`@@index([villageId, status, name])` on `Landmark` + migration)
-in a separate small PR, as agreed in the team rules for schema changes. Decision record:
-`docs/adr/ADR-landmarks-composite-index.md`.
+No filter step and no sort step: the index returns rows already ordered by `name`, and the scan stops after
+20. Single query: **91.37 ms → 6.99 ms (≈13× faster)**.
 
 ## 6. Results after optimization
 
-Same script, same data — `k6/results/read-after.json`
+Same data, same scripts, same load. Results: `k6/results/read-after.json`, `k6/results/write-after.json`
+
+### Read scenario
+
+| Metric | `landmarks_list` before | after | change | All requests before | after | change |
+|---|---|---|---|---|---|---|
+| Average | 59.42 ms | **21.80 ms** | **−63 %** | 36.37 ms | 23.87 ms | −34 % |
+| Median | 51.15 ms | 19.83 ms | −61 % | 36.99 ms | 24.60 ms | −33 % |
+| p90 | 77.59 ms | 26.82 ms | −65 % | 57.27 ms | 36.81 ms | −36 % |
+| **p95** | **107.17 ms** | **31.49 ms** | **−71 %** | 69.42 ms | **40.26 ms** | **−42 %** |
+| Max | 295.28 ms | 66.49 ms | −77 % | 703.15 ms | 260.34 ms | −63 % |
+| Iteration duration p95 | | | | 285.59 ms | 151.92 ms | −47 % |
+| Requests / error rate | | | | 1,806 / 0 % | 1,806 / 0 % | same load |
+
+**Control:** `villages_search` (not affected by the index) stayed the same — p95 41.52 ms → 42.05 ms. This
+confirms that the gain comes from the index and not from a difference between the runs.
+
+### Write scenario (cost of the extra index)
 
 | Metric | Before | After | Change |
 |---|---|---|---|
-| Average response time | 254.65 ms | **42.93 ms** | **−83 %** |
-| Median | 183.39 ms | 30.02 ms | −84 % |
-| p90 | 607.97 ms | 105.95 ms | −83 % |
-| **p95** | 701.51 ms ❌ | **140.53 ms** ✅ | **−80 %** |
-| Max | 1.33 s | 373.6 ms | −72 % |
-| Throughput | 47.6 req/s | **74.5 req/s** | **+56 %** |
-| Requests completed | 4,812 | 7,458 | +55 % |
-| Error rate | 0.00 % | 0.00 % | — |
+| Create p95 | 56.06 ms | 54.38 ms | ≈ 0 (within noise) |
+| Update p95 | 34.33 ms | 32.60 ms | ≈ 0 |
+| All writes p95 | 53.17 ms | 51.38 ms | ≈ 0 |
+| Throughput | 15.83 req/s (964) | 15.86 req/s (964) | same load |
+| Error rate / checks | 0 % / 100 % | 0 % / 100 % | — |
 
-The p95 target (< 500 ms) is now met with a wide margin. Throughput rose because each request holds
-a database connection for a much shorter time, so the same 50 users complete more iterations.
+Every write also inserts an audit entry in the same transaction and passes JWT validation; even so, replacing
+the index did not make writes slower at this load (one index was replaced, not added).
 
-## 7. Write-oriented scenario
+## 7. Conclusion
 
-`k6/write-landmarks.js` — constant **20 iterations/s** for 1 minute (each iteration = 1 create + 1 update),
-run **with the composite index in place**, so the extra index-maintenance cost is included.
-Results: `k6/results/write-baseline.json`
+| | Before | After |
+|---|---|---|
+| Landmark list p95 | 107.17 ms | **31.49 ms (−71 %)** |
+| Landmark list query (EXPLAIN) | 91.37 ms, filter + sort of 20,000 rows | **6.99 ms, index scan of 20 rows** |
+| Read scenario p95 | 69.42 ms | 40.26 ms (−42 %) |
+| Write p95 | 53.17 ms | 51.38 ms (no regression) |
 
-| Metric | All requests | `POST` create | `PATCH` update |
-|---|---|---|---|
-| Average | 15.33 ms | 18.67 ms | 11.99 ms |
-| Median | 9.98 ms | 10.19 ms | 9.79 ms |
-| p90 | 16.25 ms | 19.79 ms | 14.37 ms |
-| **p95** | **23.21 ms** | **25.86 ms** | **17.33 ms** |
-| Max | 719.76 ms | 719.76 ms | 125.13 ms |
+The bottleneck was identified from per-endpoint k6 metrics and `EXPLAIN ANALYZE`, fixed with a single index
+that matches the query, and verified by repeating the same runs.
 
-| Metric | Value |
-|---|---|
-| Throughput | **39.8 req/s** (2,400 requests, 1,200 iterations) |
-| Error rate | **0.00 %** (all 2,400 checks passed) |
-| Dropped iterations | 1 of 1,201 |
+## 8. Limitations and next steps
 
-All thresholds passed (p95 < 800 ms for create and update, error rate < 1 %). The single 720 ms maximum is
-an isolated outlier at the start of the run (p95 is 26 ms); it does not indicate a write bottleneck.
-**Conclusion:** the new index does not create a write problem at this load — write p95 stays around 25 ms.
-
-## 8. Remaining work and known limitations
-
-- **Write scenario without the index:** the write run above was taken with the index in place; a run on
-  the old schema could isolate the exact index cost (expected to be small given the 25 ms p95).
-- **Authentication:** the write scenario must log in first; added once the Auth module is merged.
-- **Village search:** a read scenario on `GET /api/v1/villages?search=…` will be added when the
-  Villages module is merged.
-- **`count(*)`:** each list request also counts matching rows for pagination metadata. It now uses the
-  new index too, but on very large villages it remains the most expensive part of the request; a cached
-  or estimated count is a possible next step.
-- **Other filters:** the `type` + `createdAt` sort path is not covered by this index. It was not the
-  bottleneck in this run, so it was left unchanged — no optimization without evidence.
+- **Load is capped by the rate limit** (1200 req/min per IP from one k6 machine). These runs show latency at
+  a realistic load, not the maximum throughput of the API; a throughput test would need several client IPs or
+  a test-only rate-limit configuration.
+- **`count(*)` for pagination** now also uses the index, but on very large villages it is still the most
+  expensive part of the list request; a cached or estimated count is a possible next step.
+- **Other sort orders** (`type` + `createdAt`) are not covered by this index. They were not the bottleneck,
+  so they were left unchanged — no optimization without evidence.
+- **Other content tables** (heritage, economy, facilities) use the same query pattern; the same index can be
+  applied if their data grows and a measurement shows the same problem.
