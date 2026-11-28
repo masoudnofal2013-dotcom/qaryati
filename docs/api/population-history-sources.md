@@ -1,5 +1,7 @@
 # API: Sources, Population and History
 
+Interactive docs (Swagger): `GET /api/docs` (tags: Sources, Population, Historical events).
+
 Base path: `/api/v1`. All bodies are JSON. Unknown fields are rejected (400).
 
 ## Authentication and roles
@@ -68,8 +70,10 @@ PATCH /api/v1/population/{id}/verify
 
 \* `status` is forced to `VERIFIED` for visitors and contributors.
 
-Note: editing a verified source returns it to `PENDING`, so everything citing it is
-hidden from visitors until it is verified again.
+Note: editing a verified source returns it to `PENDING`, so everything citing it
+(population, events, landmarks, heritage, economy, facilities) is hidden from visitors
+until it is verified again, and a village whose history source it is returns 404. See
+`docs/adr/review-workflow-for-conflicting-data.md`.
 
 ## Population records
 
