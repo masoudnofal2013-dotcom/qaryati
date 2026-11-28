@@ -273,7 +273,10 @@ model Landmark {
   createdAt   DateTime           @default(now())
   updatedAt   DateTime           @updatedAt
 
-  @@index([villageId])
+  // Serves the landmark list (filter by village + status, sorted by name) straight from the
+  // index — see docs/adr/ADR-landmarks-composite-index.md. It also covers queries on
+  // villageId alone (leading column), so it replaces the old single-column villageId index.
+  @@index([villageId, status, name])
 }
 
 model HeritageItem {
