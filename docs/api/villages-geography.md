@@ -2,6 +2,10 @@
 
 Base path: `/api/v1`. All bodies are JSON. Unknown fields are rejected (400).
 
+Every endpoint below is also documented in Swagger (`/api/docs`, tags **Villages** and
+**Geography**) with its roles, request and response schemas and error responses. Errors use
+the shared body `{ statusCode, code, message, error, details, requestId }`.
+
 ## Authentication and roles
 
 Write endpoints need `Authorization: Bearer <accessToken>` from `POST /api/v1/auth/login`.
@@ -128,8 +132,8 @@ Design and trade-offs: [ADR: External geocoding integration](../adr/external-geo
 | Timeout per request | 3 s (`GEOCODING_TIMEOUT_MS`) |
 | Retries | 2, only for timeout / network error / 429 / 5xx; backoff 0.5 s then 1 s |
 | Rate limit | at least 1.1 s between requests, identifying `User-Agent`, `countrycodes=ps` |
-| Cache | found: 7 days; not found: 1 day; provider failures are not cached |
-| Redis down | logged and ignored; the request goes to the provider |
+| Cache | Redis, key `geocode:v1:<query>`; found: 7 days; not found: 1 day; provider failures are not cached |
+| Redis down | The whole API answers 503 (the rate limiter fails closed). If only the cache connection fails, the error is logged and the lookup goes to the provider |
 
 | Response | When |
 |---|---|
@@ -143,14 +147,19 @@ Design and trade-offs: [ADR: External geocoding integration](../adr/external-geo
 - Unit tests (always run): provider retries, backoff, rate limit, timeout signal,
   User-Agent, invalid responses; cache TTLs, key normalisation, Redis down; the Redis
   adapter (expiry, single lazy connection, fails fast without a server).
-- Live tests (opt-in, real Nominatim and Redis), in PowerShell:
+- Swagger test (always run): `src/modules/villages/api-docs.spec.ts` builds the OpenAPI
+  document and checks every endpoint above (tag, summary, auth, uuid path parameters,
+  success schema, shared error body, 403/409 on reviews) and the request/response schemas.
+- Live tests (opt-in, real Nominatim and Redis):
 
 ```powershell
 docker compose up -d redis
-$env:GEOCODING_LIVE_TEST = "1"; npm test -- geocoding.live
-Remove-Item Env:GEOCODING_LIVE_TEST
+npm run test:geocoding:live
 ```
 
-They check that Sebastia is found at about 32.28, 35.20, that an unknown name returns
-nothing, and that the second lookup is served from Redis without calling Nominatim
-(the timings are printed).
+They use `REDIS_URL`, or `redis://localhost:6379/1` (the test database) when it is not set.
+They check that Sebastia is found at about 32.28, 35.20 by its English and Arabic names,
+that an unknown name returns nothing, the endpoint's query forms end to end (database
+mocked), that a provider that never answers is tried 3 times and gives 503 without
+changing the village, and that found / not-found results are served from Redis with
+7-day / 1-day expiries. The query forms and timings are printed.
