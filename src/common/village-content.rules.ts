@@ -1,13 +1,16 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { AuditAction, VerificationStatus } from '../generated/prisma/client';
-import { PUBLIC_OPTIONAL_SOURCE_WHERE } from './public-content-filters';
+import {
+  PUBLIC_OPTIONAL_SOURCE_WHERE,
+  PUBLIC_VILLAGE_WHERE,
+} from './public-content-filters';
 
 /** Rules shared by every village-content module (landmarks, heritage, economy, facilities). */
 
 /** What anonymous readers may see: verified item, verified village, and no unverified source. */
 export const PUBLIC_VILLAGE_CONTENT_WHERE = {
   ...PUBLIC_OPTIONAL_SOURCE_WHERE,
-  village: { is: { status: VerificationStatus.VERIFIED } },
+  village: { is: PUBLIC_VILLAGE_WHERE },
 };
 
 export function villageNotFound(villageId: string): NotFoundException {
