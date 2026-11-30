@@ -44,7 +44,7 @@ into that setup.
    |---|---|
    | Server | The same Redis 7.4 as the rate limiter (Compose service `redis`, `redis:7.4-alpine`, health-checked; the app waits until it is healthy) |
    | Address | `REDIS_URL`, validated at startup (must start with `redis://`). Compose uses `redis://redis:6379`; tests use logical database `/1` (`NODE_ENV=test` refuses any other) |
-   | Connection | Its own ioredis connection (`RedisGeocodingCache`), separate from the limiter's: `lazyConnect`, no offline queue, 1 retry per command, 1 s connect timeout |
+   | Connection | Its own ioredis connection (`RedisGeocodingCache`), separate from the limiter's: `lazyConnect`, no offline queue, 1 retry per command, 1 s connect timeout, 1 s command timeout, and no automatic resend of unfulfilled commands |
    | Keys | `geocode:v1:<query, trimmed and lower-cased>`. The limiter uses `qaryati:rate-limit:<bucket>:<ip>`, so the two never collide. `v1` is bumped if the cached format changes |
    | Expiry | Found: 7 days, because village locations practically never change. Not found: 1 day, so unknown names do not hit the provider repeatedly. Provider failures are never cached |
    | Memory | Every key has an expiry and there are at most about three keys per village, so no `maxmemory` or eviction policy is needed at this scale |
@@ -106,9 +106,9 @@ Negative:
   so this is enough today. With several instances the spacing should move to Redis, which
   is now always available, using the same atomic counter pattern as the HTTP limiter.
 - A worst-case failing request takes about 10 s (3 attempts x 3 s + backoff) before 503.
-- The cache connection has no command timeout. If Redis accepts connections but stops
-  answering, the rate limiter (1 s command timeout) answers 503 before geocoding is reached,
-  so this does not hang requests in practice.
+- Cache commands have a 1 s timeout. If Redis stops responding
+  after the rate limiter has accepted a request, cache command
+  failures are handled by the existing fail-open policy.
 - The cache is lost when the Redis container is recreated (no persistence).
 - Nominatim results can be imprecise for small villages. This is handled by decision 11,
   at the cost of hiding a verified village from visitors until the new coordinates are
