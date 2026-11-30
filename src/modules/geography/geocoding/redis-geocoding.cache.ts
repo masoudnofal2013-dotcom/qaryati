@@ -6,11 +6,13 @@ import { GeocodingCache } from './geocoding.types';
 export class RedisGeocodingCache extends GeocodingCache implements OnModuleDestroy {
   // Fail fast when Redis is down: the cache is an optimisation, never a hard dependency.
   private readonly client = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379', {
-    lazyConnect: true,
-    enableOfflineQueue: false,
-    maxRetriesPerRequest: 1,
-    connectTimeout: 1000,
-  });
+  lazyConnect: true,
+  enableOfflineQueue: false,
+  maxRetriesPerRequest: 1,
+  connectTimeout: 1000,
+  commandTimeout: 1000,
+  autoResendUnfulfilledCommands: false,
+});
   private connecting?: Promise<void>;
 
   async get(key: string) {
