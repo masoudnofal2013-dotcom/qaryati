@@ -24,6 +24,26 @@ const AUTH_ID = '33333333-3333-4333-8333-333333333333';
 const VILLAGE_ID = '44444444-4444-4444-8444-444444444444';
 const USER_ID = '55555555-5555-4555-8555-555555555555';
 const NAME_ID = '66666666-6666-4666-8666-666666666666';
+const UPDATED_AT = new Date('2026-11-26T10:00:00.000Z');
+
+const villageFields = {
+  id: VILLAGE_ID,
+  nameAr: 'بيتين',
+  nameEn: 'Beitin',
+  nameOrigin: null,
+  governorateId: GOV_ID,
+  localAuthorityId: null,
+  latitude: null,
+  longitude: null,
+  elevationMeters: null,
+  areaKm2: null,
+  locationDescription: null,
+  historicalOverview: null,
+  historySourceId: null,
+  status: VerificationStatus.PENDING,
+  createdAt: UPDATED_AT,
+  updatedAt: UPDATED_AT,
+};
 
 describe('VillagesService', () => {
   let service: VillagesService;
@@ -58,7 +78,7 @@ describe('VillagesService', () => {
   const baseQuery = { page: 1, limit: 20, sortBy: 'nameAr' as const, order: 'asc' as const };
 
   beforeEach(async () => {
-    jest.clearAllMocks();
+    jest.resetAllMocks();
     prisma.$transaction.mockImplementation((arg: unknown) =>
       Array.isArray(arg) ? Promise.all(arg) : (arg as (tx: typeof prisma) => unknown)(prisma),
     );
@@ -134,21 +154,21 @@ describe('VillagesService', () => {
 
   describe('remove', () => {
     it('returns 409 when the village still has related records', async () => {
-      prisma.village.findUnique.mockResolvedValue({ id: VILLAGE_ID });
+      prisma.village.findUnique.mockResolvedValue(villageFields);
       prisma.village.delete.mockRejectedValue(
         new Prisma.PrismaClientKnownRequestError('FK', { code: 'P2003', clientVersion: 'test' }),
       );
       await expect(service.remove(VILLAGE_ID, USER_ID)).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.village.delete).toHaveBeenCalledWith({
+        where: { id: VILLAGE_ID, updatedAt: UPDATED_AT },
+      });
+      expect(prisma.auditLog.create).not.toHaveBeenCalled();
     });
   });
 
   describe('geocode', () => {
     const village = {
-      id: VILLAGE_ID,
-      nameAr: 'بيتين',
-      nameEn: 'Beitin',
-      latitude: null,
-      longitude: null,
+      ...villageFields,
       governorate: { nameAr: 'رام الله والبيرة', nameEn: 'Ramallah and al-Bireh' },
     };
 
@@ -160,12 +180,36 @@ describe('VillagesService', () => {
         displayName: 'Beitin',
         provider: 'nominatim',
       });
-      prisma.village.update.mockResolvedValue({ ...village, latitude: 31.92, longitude: 35.24 });
+      prisma.village.update.mockImplementation(async ({ data }) => ({ ...village, ...data }));
 
       const result = await service.geocode(VILLAGE_ID, false, USER_ID);
 
       expect(geocoding.geocode).toHaveBeenCalledWith('Beitin, Ramallah and al-Bireh');
       expect(result.village.latitude).toBe(31.92);
+      expect(prisma.village.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: VILLAGE_ID, updatedAt: UPDATED_AT },
+          data: {
+            latitude: 31.92,
+            longitude: 35.24,
+            status: VerificationStatus.PENDING,
+            updatedAt: expect.any(Date),
+          },
+        }),
+      );
+      expect(result.village.updatedAt.getTime()).toBeGreaterThan(UPDATED_AT.getTime());
+      expect(prisma.auditLog.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          action: AuditAction.UPDATE,
+          before: expect.objectContaining({ nameAr: village.nameAr, latitude: null }),
+          after: expect.objectContaining({
+            nameAr: village.nameAr,
+            latitude: 31.92,
+            longitude: 35.24,
+            geocodedFrom: 'Beitin',
+          }),
+        }),
+      });
     });
 
     it('falls back to the village name alone when "name, governorate" is not found', async () => {
@@ -173,12 +217,26 @@ describe('VillagesService', () => {
       geocoding.geocode
         .mockResolvedValueOnce(null)
         .mockResolvedValueOnce({ latitude: 32.27, longitude: 35.19, displayName: 'x', provider: 'nominatim' });
-      prisma.village.update.mockResolvedValue({ ...village, latitude: 32.27, longitude: 35.19 });
+      prisma.village.update.mockImplementation(async ({ data }) => ({ ...village, ...data }));
 
       await service.geocode(VILLAGE_ID, false, USER_ID);
 
       expect(geocoding.geocode).toHaveBeenNthCalledWith(1, 'Beitin, Ramallah and al-Bireh');
       expect(geocoding.geocode).toHaveBeenNthCalledWith(2, 'Beitin');
+    });
+
+    it('rejects a geocoding write when the village has changed', async () => {
+      prisma.village.findUnique.mockResolvedValue(village);
+      geocoding.geocode.mockResolvedValue({
+        latitude: 31.92, longitude: 35.24, displayName: 'Beitin', provider: 'nominatim',
+      });
+      prisma.village.update.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('Stale village', {
+          code: 'P2025', clientVersion: 'test',
+        }),
+      );
+      await expect(service.geocode(VILLAGE_ID, false, USER_ID)).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.auditLog.create).not.toHaveBeenCalled();
     });
 
     it('returns 404 after trying every query form', async () => {
@@ -220,26 +278,20 @@ describe('VillagesService', () => {
 
   describe('editing sends verified content back to review', () => {
     const verified = {
-      id: VILLAGE_ID,
-      nameAr: 'بيتين',
-      nameEn: 'Beitin',
-      governorateId: GOV_ID,
-      localAuthorityId: null,
-      latitude: null,
-      longitude: null,
+      ...villageFields,
       status: VerificationStatus.VERIFIED,
     };
 
     it('update sets the village back to PENDING and audits the change', async () => {
       prisma.village.findUnique.mockResolvedValue(verified);
-      prisma.village.update.mockResolvedValue({ ...verified, nameEn: 'Baytin', status: 'PENDING' });
+      prisma.village.update.mockImplementation(async ({ data }) => ({ ...verified, ...data }));
 
       await service.update(VILLAGE_ID, { nameEn: 'Baytin' }, USER_ID);
 
       expect(prisma.village.update).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { id: VILLAGE_ID },
-          data: { nameEn: 'Baytin', status: VerificationStatus.PENDING },
+          where: { id: VILLAGE_ID, updatedAt: UPDATED_AT },
+          data: { nameEn: 'Baytin', status: VerificationStatus.PENDING, updatedAt: expect.any(Date) },
         }),
       );
       expect(prisma.auditLog.create).toHaveBeenCalledWith({
@@ -251,9 +303,21 @@ describe('VillagesService', () => {
       });
     });
 
+    it('rejects a stale update without writing an audit entry', async () => {
+      prisma.village.findUnique.mockResolvedValue(verified);
+      prisma.village.update.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('Stale village', {
+          code: 'P2025', clientVersion: 'test',
+        }),
+      );
+      await expect(service.update(VILLAGE_ID, { nameEn: 'Baytin' }, USER_ID))
+        .rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.auditLog.create).not.toHaveBeenCalled();
+    });
+
     it('a client cannot keep the village verified by sending status in the body', async () => {
       prisma.village.findUnique.mockResolvedValue(verified);
-      prisma.village.update.mockResolvedValue({ ...verified, status: 'PENDING' });
+      prisma.village.update.mockImplementation(async ({ data }) => ({ ...verified, ...data }));
 
       await service.update(
         VILLAGE_ID,
@@ -279,13 +343,19 @@ describe('VillagesService', () => {
         displayName: 'Sebastia',
         provider: 'nominatim',
       });
-      prisma.village.update.mockResolvedValue({ ...verified, status: 'PENDING' });
+      prisma.village.update.mockImplementation(async ({ data }) => ({ ...verified, ...data }));
 
       await service.geocode(VILLAGE_ID, false, USER_ID);
 
       expect(prisma.village.update).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: { latitude: 32.2758, longitude: 35.1952, status: VerificationStatus.PENDING },
+          where: { id: VILLAGE_ID, updatedAt: UPDATED_AT },
+          data: {
+            latitude: 32.2758,
+            longitude: 35.1952,
+            status: VerificationStatus.PENDING,
+            updatedAt: expect.any(Date),
+          },
         }),
       );
       expect(prisma.auditLog.create).toHaveBeenCalledWith({
@@ -303,18 +373,29 @@ describe('VillagesService', () => {
     });
 
     it('verifies a pending village inside a transaction and audits it', async () => {
-      prisma.village.findUnique.mockResolvedValue({ id: VILLAGE_ID, status: 'PENDING' });
+      prisma.village.findUnique.mockResolvedValue(villageFields);
       prisma.village.updateMany.mockResolvedValue({ count: 1 });
-      prisma.village.findUniqueOrThrow.mockResolvedValue({ id: VILLAGE_ID, status: 'VERIFIED' });
+      prisma.village.findUniqueOrThrow.mockImplementation(async () => ({
+        ...villageFields,
+        ...prisma.village.updateMany.mock.calls[0][0].data,
+      }));
 
       const result = await service.review(VILLAGE_ID, VerificationStatus.VERIFIED, USER_ID, {});
 
       expect(result.status).toBe('VERIFIED');
-      expect(prisma.$transaction).toHaveBeenCalled();
+      expect(prisma.$transaction).toHaveBeenCalledWith(
+        expect.any(Function),
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      );
       expect(prisma.village.updateMany).toHaveBeenCalledWith({
-        where: { id: VILLAGE_ID, status: VerificationStatus.PENDING },
-        data: { status: VerificationStatus.VERIFIED },
+        where: {
+          id: VILLAGE_ID,
+          updatedAt: UPDATED_AT,
+          AND: [{ status: VerificationStatus.PENDING }],
+        },
+        data: { status: VerificationStatus.VERIFIED, updatedAt: expect.any(Date) },
       });
+      expect(result.updatedAt.getTime()).toBeGreaterThan(UPDATED_AT.getTime());
       expect(prisma.auditLog.create).toHaveBeenCalledWith({
         data: expect.objectContaining({ action: AuditAction.VERIFY, entityType: 'Village' }),
       });

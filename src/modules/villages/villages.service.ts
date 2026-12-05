@@ -168,10 +168,10 @@ export class VillagesService {
 
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.village.update({
-        where: { id },
+        where: { id, updatedAt: existing.updatedAt },
         // Any edit sends the village back to review, even if it was verified
         // (same policy as sources): visitors must only see content someone checked.
-        data: { ...dto, status: VerificationStatus.PENDING },
+        data: { ...dto, status: VerificationStatus.PENDING, updatedAt: nextVillageTimestamp(existing.updatedAt) },
         include: LIST_INCLUDE,
       });
       await writeAudit(tx, {
@@ -183,14 +183,14 @@ export class VillagesService {
         after: updated,
       });
       return updated;
-    });
+    }).catch(handleVillageWriteConflict);
   }
 
   async remove(id: string, actorId: string) {
     const existing = await this.getVillageOrThrow(id);
     try {
       await this.prisma.$transaction(async (tx) => {
-        await tx.village.delete({ where: { id } });
+        await tx.village.delete({ where: { id, updatedAt: existing.updatedAt } });
         await writeAudit(tx, {
           actorId,
           action: AuditAction.DELETE,
@@ -208,7 +208,7 @@ export class VillagesService {
           'This village still has related records (names, population, history...) and cannot be deleted',
         );
       }
-      throw error;
+      handleVillageWriteConflict(error);
     }
   }
 
@@ -268,16 +268,18 @@ export class VillagesService {
       );
     }
     const found = result;
+    // The provider may have taken several seconds; do not overwrite a newer edit.
 
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.village.update({
-        where: { id },
+        where: { id, updatedAt: village.updatedAt },
         // Coordinates from OpenStreetMap can point to another place with the same name,
         // so a geocoded village goes back to review like any other edit.
         data: {
           latitude: found.latitude,
           longitude: found.longitude,
           status: VerificationStatus.PENDING,
+          updatedAt: nextVillageTimestamp(village.updatedAt),
         },
         include: LIST_INCLUDE,
       });
@@ -286,42 +288,38 @@ export class VillagesService {
         action: AuditAction.UPDATE,
         entityType: 'Village',
         entityId: id,
-        before: {
-          latitude: village.latitude,
-          longitude: village.longitude,
-          status: village.status,
-        },
-        after: {
-          latitude: found.latitude,
-          longitude: found.longitude,
-          status: updated.status,
-          geocodedFrom: found.displayName,
-        },
+        before: village,
+        after: { ...updated, geocodedFrom: found.displayName },
       });
       return { village: updated, geocoding: found };
-    });
+    }).catch(handleVillageWriteConflict);
   }
 
   /** Verify or reject a pending village (ADMIN / EDITOR, never the village's own author). */
   review(id: string, status: ReviewStatus, reviewerId: string, input: ReviewInput) {
-    return this.prisma.$transaction((tx) =>
-      reviewContent(
+    return this.prisma.$transaction(async (tx) => {
+      const before = await tx.village.findUnique({ where: { id } });
+      if (!before) throw new NotFoundException(`Village ${id} not found`);
+      return reviewContent(
         tx,
         {
           entityType: 'Village',
           entityId: id,
-          load: () => tx.village.findUnique({ where: { id } }),
+          load: async () => before,
           notFound: () => new NotFoundException(`Village ${id} not found`),
           setStatus: (where, newStatus) =>
-            tx.village.updateMany({ where: { id, ...where }, data: { status: newStatus } }),
+            tx.village.updateMany({
+              where: { id, updatedAt: before.updatedAt, AND: [where] },
+              data: { status: newStatus, updatedAt: nextVillageTimestamp(before.updatedAt) },
+            }),
           reload: () =>
             tx.village.findUniqueOrThrow({ where: { id }, include: LIST_INCLUDE }),
         },
         status,
         reviewerId,
         input,
-      ),
-    );
+      );
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }).catch(handleVillageWriteConflict);
   }
 
   // ---------- alternative / historical names ----------
@@ -628,4 +626,17 @@ function assertCoordinatePair(
       'latitude and longitude must be provided together',
     );
   }
+}
+
+// Keep the concurrency token distinct even when two writes happen in the same millisecond.
+function nextVillageTimestamp(previous: Date): Date {
+  return new Date(Math.max(Date.now(), previous.getTime() + 1));
+}
+
+function handleVillageWriteConflict(error: unknown): never {
+  if (error instanceof Prisma.PrismaClientKnownRequestError &&
+      (error.code === 'P2025' || error.code === 'P2034')) {
+    throw new ConflictException('Village changed concurrently; reload and try again');
+  }
+  throw error;
 }

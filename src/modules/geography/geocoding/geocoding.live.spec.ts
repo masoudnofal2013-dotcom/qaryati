@@ -42,6 +42,16 @@ function villagesServiceWith(geocoding: GeocodingService) {
     id: VILLAGE_ID,
     nameAr: 'سبسطية',
     nameEn: 'Sebastia',
+    nameOrigin: null,
+    governorateId: '11111111-1111-4111-8111-111111111111',
+    localAuthorityId: null,
+    elevationMeters: null,
+    areaKm2: null,
+    locationDescription: null,
+    historicalOverview: null,
+    historySourceId: null,
+    createdAt: new Date('2026-11-26T10:00:00.000Z'),
+    updatedAt: new Date('2026-11-26T10:00:00.000Z'),
     latitude: null,
     longitude: null,
     status: VerificationStatus.VERIFIED,
@@ -96,11 +106,25 @@ describeLive('Geocoding (live: Nominatim + Redis)', () => {
       expect(result.geocoding.longitude).toBeCloseTo(SEBASTIA.longitude, 1);
       expect(result.village.status).toBe(VerificationStatus.PENDING);
       expect(tx.village.update).toHaveBeenCalledTimes(1);
+      expect(tx.village.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: VILLAGE_ID, updatedAt: new Date('2026-11-26T10:00:00.000Z') },
+        data: expect.objectContaining({ updatedAt: expect.any(Date) }),
+      }));
+      expect(result.village.updatedAt.getTime()).toBeGreaterThan(
+        new Date('2026-11-26T10:00:00.000Z').getTime(),
+      );
       expect(tx.auditLog.create).toHaveBeenCalledWith({
         data: expect.objectContaining({
           action: AuditAction.UPDATE,
           entityType: 'Village',
-          after: expect.objectContaining({ geocodedFrom: result.geocoding.displayName }),
+          before: expect.objectContaining({ nameAr: 'سبسطية', latitude: null }),
+          after: expect.objectContaining({
+            nameAr: 'سبسطية',
+            latitude: result.geocoding.latitude,
+            longitude: result.geocoding.longitude,
+            status: VerificationStatus.PENDING,
+            geocodedFrom: result.geocoding.displayName,
+          }),
         }),
       });
       // Printed so the result can be checked by hand and quoted in the docs.
