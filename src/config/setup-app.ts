@@ -1,6 +1,7 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 
 import { ConfigService } from '@nestjs/config';
+import { json, type NextFunction, type Request, type Response } from 'express';
 
 import { requestContextMiddleware } from '../common/middleware/request-context.middleware';
 import { HttpExceptionFilter } from '../common/filters/http-exception.filter';
@@ -41,6 +42,16 @@ export function setupApp(
 
     app.use(rateLimiter.middleware);
   }
+
+  // A batch of villages with descriptions does not fit the default 100 KB body limit.
+  // Only this route gets a larger one; it is registered before Nest's own body parser,
+  // and after the rate limiter so refused requests are never parsed.
+  // The wrapper matters: Nest skips registering its body parser for ALL routes when it
+  // finds a middleware already named `jsonParser` (the name of what json() returns).
+  const largeJson = json({ limit: '1mb' });
+  app.use('/api/v1/villages/bulk', function bulkVillagesBody(req: Request, res: Response, next: NextFunction) {
+    largeJson(req, res, next);
+  });
 
   app.useGlobalFilters(new HttpExceptionFilter());
 

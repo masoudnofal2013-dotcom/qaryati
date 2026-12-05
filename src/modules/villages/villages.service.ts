@@ -26,14 +26,8 @@ import { CreateVillageDto } from './dto/create-village.dto';
 import { QueryVillagesDto, VillageSortField } from './dto/query-villages.dto';
 import { UpdateVillageDto } from './dto/update-village.dto';
 import { reviewContent, ReviewInput, ReviewStatus } from './review-content';
+import { LIST_INCLUDE } from './village.include';
 import { writeAudit } from './write-audit';
-
-const LIST_INCLUDE = {
-  governorate: { select: { id: true, nameAr: true, nameEn: true } },
-  localAuthority: {
-    select: { id: true, nameAr: true, nameEn: true, type: true },
-  },
-} satisfies Prisma.VillageInclude;
 
 const DETAIL_INCLUDE = {
   ...LIST_INCLUDE,

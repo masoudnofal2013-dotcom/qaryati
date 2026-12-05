@@ -46,18 +46,25 @@ function toAuditJson(value: unknown): Prisma.InputJsonValue | undefined {
   return json === undefined ? undefined : JSON.parse(json);
 }
 
+function toAuditRow(entry: AuditEntry) {
+  return {
+    actorId: entry.actorId,
+    action: entry.action,
+    entityType: entry.entityType,
+    entityId: entry.entityId,
+    before: toAuditJson(entry.before),
+    after: toAuditJson(entry.after),
+    requestId: entry.requestId ?? getRequestId(),
+  };
+}
+
 export function writeAudit(tx: Prisma.TransactionClient, entry: AuditEntry) {
-  return tx.auditLog.create({
-    data: {
-      actorId: entry.actorId,
-      action: entry.action,
-      entityType: entry.entityType,
-      entityId: entry.entityId,
-      before: toAuditJson(entry.before),
-      after: toAuditJson(entry.after),
-      requestId: entry.requestId ?? getRequestId(),
-    },
-  });
+  return tx.auditLog.create({ data: toAuditRow(entry) });
+}
+
+/** One INSERT for many entries, for operations that change many records at once. */
+export function writeAuditMany(tx: Prisma.TransactionClient, entries: AuditEntry[]) {
+  return tx.auditLog.createMany({ data: entries.map(toAuditRow) });
 }
 
 @Injectable()
