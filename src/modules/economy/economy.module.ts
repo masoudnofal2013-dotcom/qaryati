@@ -9,5 +9,6 @@ import { EconomyService } from './economy.service';
   imports: [DatabaseModule, AuditModule],
   controllers: [EconomyController],
   providers: [EconomyService, EconomyRepository],
+  exports: [EconomyService],
 })
 export class EconomyModule {}

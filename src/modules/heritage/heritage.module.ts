@@ -9,5 +9,6 @@ import { HeritageService } from './heritage.service';
   imports: [DatabaseModule, AuditModule],
   controllers: [HeritageController],
   providers: [HeritageService, HeritageRepository],
+  exports: [HeritageService],
 })
 export class HeritageModule {}

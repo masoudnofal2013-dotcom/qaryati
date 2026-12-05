@@ -7,6 +7,14 @@ import { NearbyPlacesController } from '../geography/nearby-places.controller';
 import { NearbyPlacesService } from '../geography/nearby-places.service';
 import { LandmarksController } from '../landmarks/landmarks.controller';
 import { LandmarksService } from '../landmarks/landmarks.service';
+import { NotificationsController } from '../notifications/notifications.controller';
+import { NotificationsService } from '../notifications/notifications.service';
+import { VillageProfileController } from '../village-profile/village-profile.controller';
+import { VillageProfileService } from '../village-profile/village-profile.service';
+import { VillageBulkController } from './village-bulk.controller';
+import { VillageBulkService } from './village-bulk.service';
+import { VillageMapController } from './village-map.controller';
+import { VillageMapService } from './village-map.service';
 import { VillagesController } from './villages.controller';
 import { VillagesService } from './villages.service';
 
@@ -96,6 +104,21 @@ const EXPECTED: Array<[Type<unknown>, Type<unknown>, string, string[]]> = [
       'patch /api/v1/villages/{villageId}/nearby/{nearbyId}/verify',
       'patch /api/v1/villages/{villageId}/nearby/{nearbyId}/reject',
       'delete /api/v1/villages/{villageId}/nearby/{nearbyId}',
+    ],
+  ],
+  [VillageProfileController, VillageProfileService, 'Villages', ['get /api/v1/villages/{id}/profile']],
+  [VillageBulkController, VillageBulkService, 'Villages', ['post /api/v1/villages/bulk']],
+  [VillageMapController, VillageMapService, 'Villages', ['get /api/v1/villages/geojson']],
+  [
+    NotificationsController,
+    NotificationsService,
+    'Notifications',
+    [
+      'get /api/v1/notifications',
+      'get /api/v1/notifications/unread-count',
+      'patch /api/v1/notifications/read-all',
+      'patch /api/v1/notifications/{id}/read',
+      'delete /api/v1/notifications/{id}',
     ],
   ],
 ];

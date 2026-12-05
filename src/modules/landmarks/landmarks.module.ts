@@ -9,5 +9,6 @@ import { LandmarksService } from './landmarks.service';
   imports: [DatabaseModule, AuditModule],
   controllers: [LandmarksController],
   providers: [LandmarksService, LandmarksRepository],
+  exports: [LandmarksService],
 })
 export class LandmarksModule {}
