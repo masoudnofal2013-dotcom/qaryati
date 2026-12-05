@@ -13,9 +13,11 @@ describe('NotificationDispatcher', () => {
   let dispatcher: NotificationDispatcher;
   let sleep: jest.SpyInstance;
 
+  let logError: jest.SpyInstance;
+
   beforeEach(() => {
     jest.resetAllMocks();
-    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    logError = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     first.draft.mockResolvedValue([{ recipientId: 'a' }]);
     second.draft.mockResolvedValue([]);
     prisma.notification.createMany.mockResolvedValue({ count: 1 });
@@ -49,7 +51,7 @@ describe('NotificationDispatcher', () => {
 
     expect(first.draft).toHaveBeenCalledTimes(MAX_DELIVERY_ATTEMPTS);
     expect(second.draft).toHaveBeenCalledTimes(1);
-    expect(Logger.prototype.error).toHaveBeenCalledWith(expect.stringContaining('audit-1'));
+    expect(logError).toHaveBeenCalledWith(expect.stringContaining('audit-1'));
   });
 
   it('does not make the publisher wait, and shutdown does wait', async () => {

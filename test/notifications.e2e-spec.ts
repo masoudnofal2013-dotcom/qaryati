@@ -114,7 +114,7 @@ describe('Notifications (e2e)', () => {
       patch(`/landmarks/${id}/reject`, author, { note: 'مكرر' }),
     ]);
 
-    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(results.map((r) => r.status).sort((a, b) => a - b)).toEqual([200, 409]);
     expect(await inbox(contributor)).toHaveLength(1);
   });
 
