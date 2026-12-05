@@ -44,16 +44,18 @@ describe('cache routes', () => {
     expect(writeTagsFor(method, path)).toEqual(ALL_CACHE_TAGS);
   });
 
-  it.each([
-    ['PATCH', `/api/v1/villages/${ID}/names/${ID}/verify`, ['villages']],
-    ['DELETE', `/api/v1/villages/${ID}/nearby/${ID}`, ['villages']],
-    ['PATCH', `/api/v1/population/${ID}/verify`, ['population']],
-    ['PATCH', `/api/v1/events/${ID}`, ['history']],
-    ['PATCH', `/api/v1/landmarks/${ID}/reject`, ['content']],
-    ['DELETE', `/api/v1/facilities/${ID}`, ['content']],
-  ])('%s %s invalidates %p', (method, path, tags) => {
-    expect(writeTagsFor(method, path)).toEqual(tags);
-  });
+
+it.each([
+  ['PATCH', `/api/v1/villages/${ID}/names/${ID}/verify`, ['villages']],
+  ['DELETE', `/api/v1/villages/${ID}/nearby/${ID}`, ['villages']],
+  ['PATCH', `/api/v1/population/${ID}/verify`, ['population', 'villages']],
+  ['PATCH', `/api/v1/events/${ID}`, ['history', 'villages']],
+  ['PATCH', `/api/v1/landmarks/${ID}/reject`, ['content', 'villages']],
+  ['DELETE', `/api/v1/facilities/${ID}`, ['content', 'villages']],
+])('%s %s invalidates %p', (method, path, tags) => {
+  expect(writeTagsFor(method, path)).toEqual(tags);
+});
+
 
   it.each([
     ['POST', '/api/v1/sources'],
@@ -69,4 +71,25 @@ describe('cache routes', () => {
     expect(normalizePath('/api/v1/villages/?search=x')).toBe('/villages');
     expect(normalizePath('/api/v1')).toBe('/');
   });
+
+  it('invalidates all tags after restoring a village version', () => {
+  expect(
+    writeTagsFor(
+      'POST',
+      `/api/v1/villages/${ID}/versions/${ID}/restore`,
+    ),
+  ).toEqual(ALL_CACHE_TAGS);
+});
+
+it('never caches GeoJSON streaming responses', () => {
+  expect(
+    readTagFor('/api/v1/villages/geojson'),
+  ).toBeNull();
+});
+
+it('handles case-insensitive routes', () => {
+  expect(
+    writeTagsFor('PATCH', `/API/V1/VILLAGES/${ID}`),
+  ).toEqual(ALL_CACHE_TAGS);
+});
 });

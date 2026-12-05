@@ -28,7 +28,10 @@ describe('ContentChangeInterceptor (publishes content changes)', () => {
     order.push('response');
 
     expect(body).toEqual({ id: 'x' });
-    expect(order).toEqual(['invalidated population', 'response']);
+    expect(order).toEqual([
+  'invalidated population,villages',
+  'response',
+]);
   });
 
   it('a change to a source invalidates every group', async () => {

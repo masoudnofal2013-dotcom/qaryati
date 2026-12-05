@@ -43,9 +43,9 @@ export class PublicCacheStore implements OnModuleInit, OnModuleDestroy {
 
   constructor(config: ConfigService) {
     const flag = config.get<string>('PUBLIC_CACHE_ENABLED');
-    // On by default, off in automated tests unless a test turns it on explicitly.
-    this.enabled = flag === undefined ? config.get<string>('NODE_ENV') !== 'test' : flag === 'true';
 
+// Opt-in until strict cache consistency is implemented.
+this.enabled = flag === 'true';
     const ttl = Number(config.get<string>('PUBLIC_CACHE_TTL_SECONDS') ?? DEFAULT_TTL_SECONDS);
     this.ttlSeconds = Number.isInteger(ttl) && ttl >= 1 && ttl <= 3600 ? ttl : DEFAULT_TTL_SECONDS;
 
