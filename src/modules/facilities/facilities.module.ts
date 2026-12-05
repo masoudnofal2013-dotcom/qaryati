@@ -9,5 +9,6 @@ import { FacilitiesService } from './facilities.service';
   imports: [DatabaseModule, AuditModule],
   controllers: [FacilitiesController],
   providers: [FacilitiesService, FacilitiesRepository],
+  exports: [FacilitiesService],
 })
 export class FacilitiesModule {}
