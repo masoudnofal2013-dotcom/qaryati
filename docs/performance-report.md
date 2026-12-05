@@ -162,3 +162,74 @@ that matches the query, and verified by repeating the same runs.
   so they were left unchanged — no optimization without evidence.
 - **Other content tables** (heritage, economy, facilities) use the same query pattern; the same index can be
   applied if their data grows and a measurement shows the same problem.
+
+## 9. Bonus optimizations (Member 3): Arabic search and public API cache
+
+Same method as above: measure, read `EXPLAIN`, make one change, then measure again under the same conditions.
+Data: `k6/perf-seed-villages.sql` on top of the demo seed (20,000 villages, 40,000 alternative names,
+~21,000 population records). Decisions: `docs/adr/ADR-arabic-search.md`, `docs/adr/ADR-public-api-caching.md`.
+
+### 9.1 Arabic-aware search (query level, EXPLAIN ANALYZE)
+
+| Term | Before: found | Before: time | After: found | After: time |
+|---|---:|---:|---:|---:|
+| بيت إجزا | 9 | 94 ms | **14** | 0.8 ms |
+| بيت اجزا | 5 | 57 ms | **14** | 0.7 ms |
+| سبسطيه | 70 | 55 ms | **205** | 6.1 ms |
+| سبسطية | 135 | 62 ms | **205** | 6.2 ms |
+| Sebastia | 205 | 46 ms | 205 | 2.9 ms |
+| ترمسعيا | 0 | 50 ms | **195** | 6.6 ms |
+
+- Before: `Seq Scan on "Village"` + `Seq Scan on "VillageName"` (leading `%` cannot use a B-tree).
+- After: `Bitmap Index Scan` on `Village_nameAr_search_idx`, `Village_nameEn_search_idx`, `VillageName_name_search_idx`.
+- Terms shorter than 3 letters keep the old query (44–48 ms before and after), because trigrams cannot help them.
+- Cost: inserting 5,000 villages ~280 ms with the indexes vs ~130 ms without (~0.03 ms per row); 11.5 MB of index.
+
+### 9.2 Search under load (`k6/read-village-search.js`, 15 req/s, 2 min, cache off)
+
+Before = `feature/final-integration` code; after = this branch + migration. Same data, same script.
+
+| villages_search | Before | After | Change |
+|---|---:|---:|---:|
+| requests | 1,800 | 1,801 | |
+| avg | 303.63 ms | **26.80 ms** | −91 % |
+| median | 283.18 ms | 19.03 ms | −93 % |
+| p90 | 371.98 ms | 48.63 ms | −87 % |
+| p95 | 395.71 ms | **76.63 ms** | −81 % |
+| max | 514.11 ms | 234.12 ms | −54 % |
+| errors | 0.00 % | 0.00 % | |
+
+Before the change the search p95 (396 ms) was close to the 500 ms target; after it is well below it.
+The searched terms include both spellings of each name, so the "after" run also returns more correct results.
+
+### 9.3 Public API cache (`k6/read-public-cache.js`, 15 req/s, 2 min)
+
+Same data, code and script; only `PUBLIC_CACHE_ENABLED` changes between runs (API restarted in between).
+
+| Endpoint | Cache off avg | Cache off p95 | Cache on avg | Cache on p95 | p95 change |
+|---|---:|---:|---:|---:|---:|
+| village_detail | 16.19 ms | 61.17 ms | 5.30 ms | 12.68 ms | −79 % |
+| population_history | 11.34 ms | 35.85 ms | 3.91 ms | 8.21 ms | −77 % |
+| landmarks_list | 12.88 ms | 40.28 ms | 3.74 ms | 9.03 ms | −78 % |
+| governorate_report | 32.88 ms | 45.76 ms | 3.41 ms | 5.18 ms | **−89 %** |
+| villages_search | 16.75 ms | 32.51 ms | 3.74 ms | 5.66 ms | −83 % |
+| **all requests** | **18.05 ms** | **44.49 ms** | **4.11 ms** | **8.53 ms** | **−81 %** |
+| cache hit ratio | 0 % | | 96.6 % | | |
+| errors | 0.00 % (0 / 1,806) | | 0.06 % (1 / 1,806) | | |
+
+The governorate report gains the most: it aggregates every population record (53–87 ms per query on this
+dataset), and with the cache PostgreSQL computes it once per TTL or after a change instead of on every request.
+The hit ratio is 96.6 % rather than 100 % because the first request for each URL (and each request after the
+60 s TTL) is a MISS. The single failed request in the cache-on run is within the 1 % error threshold.
+
+**Run notes.** k6 ran in Docker (`docker run --rm -v "${PWD}:/work" -w /work grafana/k6 run -e
+BASE_URL=http://host.docker.internal:3000/api/v1 ...`) against `npm run start:dev`. The compose `app` container
+must be stopped first (`docker compose stop app`); otherwise it also listens on port 3000 and answers instead of
+the API under test. Runs were separated by at least 60 s (one rate-limit window).
+
+### 9.4 Correctness checks for the cache
+
+- Edit a verified village as an editor: the village goes back to `PENDING`, and the next visitor request is
+  **404 `X-Cache: MISS`** (never the old cached copy). Covered by `test/public-cache.e2e-spec.ts`.
+- Editors and admins always get `X-Cache: BYPASS`.
+- Redis stopped: requests are still answered from PostgreSQL.

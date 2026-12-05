@@ -387,7 +387,41 @@ describe('VillagesService', () => {
       expect(query.sql).toContain(`v."status" = ?::"VerificationStatus"`);
       expect(query.sql).toContain(`hs."status" = 'VERIFIED'`);
       expect(query.values).toContain('VERIFIED');
-      expect(query.values).toContain('%Bethaven%');
+      // The term is sent as a parameter; the % wildcards are added in SQL after normalization.
+      expect(query.values).toContain('Bethaven');
+    });
+
+    it('Arabic-aware search: 3+ letters use qaryati_normalize on every name source (indexed path)', async () => {
+      prisma.$queryRaw.mockResolvedValue([]);
+
+      await service.findAll({ ...baseQuery, search: 'بيت إجزا' }, true);
+
+      const query = lastRawSql();
+      expect(query.sql).toContain('qaryati_normalize(?)');
+      expect(query.sql).toContain('qaryati_normalize(v."nameAr") LIKE term.pattern');
+      expect(query.sql).toContain('qaryati_normalize(v."nameEn") LIKE term.pattern');
+      expect(query.sql).toContain('qaryati_normalize(n."name") LIKE term.pattern');
+      expect(query.sql).toContain('UNION');
+    });
+
+    it('1-2 letter terms keep the plain ILIKE query (a trigram index cannot help them)', async () => {
+      prisma.$queryRaw.mockResolvedValue([]);
+
+      await service.findAll({ ...baseQuery, search: 'بي' }, true);
+
+      const query = lastRawSql();
+      expect(query.sql).not.toContain('qaryati_normalize(v."nameAr")');
+      expect(query.sql).toContain('v."nameAr" ILIKE term.raw_pattern');
+      // Public filters still apply on the short-term path.
+      expect(query.sql).toContain(`n."status" = 'VERIFIED'`);
+    });
+
+    it('escapes % and _ so they are matched literally', async () => {
+      prisma.$queryRaw.mockResolvedValue([]);
+
+      await service.findAll({ ...baseQuery, search: '100%_x' }, true);
+
+      expect(lastRawSql().values).toContain('100\\%\\_x');
     });
 
     it('a visitor asking for status=PENDING still gets VERIFIED villages only', async () => {
