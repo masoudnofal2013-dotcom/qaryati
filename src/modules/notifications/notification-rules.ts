@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 
 import { Change } from '../../common/events/committed-changes';
 import { PrismaService } from '../../database/prisma.service';
-import { AuditAction, NotificationType, Prisma, Role } from '../../generated/prisma/client';
+import { AuditAction, NotificationType, Prisma, Role, VerificationStatus } from '../../generated/prisma/client';
 
 export type NotificationDraft = Prisma.NotificationCreateManyInput;
 
@@ -36,7 +36,7 @@ type Fields = Record<string, unknown>;
 const fields = (change: Change) => (change.after ?? change.before ?? {}) as Fields;
 const text = (value: unknown) => (typeof value === 'string' && value ? value : undefined);
 
-/** For example: landmark "عين البلد". */
+/** Describes a reviewable record using its name or title. */
 function describe(change: Change): string {
   const data = fields(change);
   const name =
@@ -98,7 +98,17 @@ export class ReviewOutcomeRule implements NotificationRule {
   }
 }
 
-/** Tells editors and admins that something new is waiting for review. */
+/** A rollback is recorded as UPDATE and creates a new pending village version. */
+function isVillageRestore(change: Change): boolean {
+  const data = fields(change);
+  return change.action === AuditAction.UPDATE &&
+    change.entityType === 'Village' &&
+    data.status === VerificationStatus.PENDING &&
+    typeof data.restoredFromVersionId === 'string' &&
+    data.restoredFromVersionId.length > 0;
+}
+
+/** Tells editors and admins that a submission or restored village awaits review. */
 @Injectable()
 export class NewSubmissionRule implements NotificationRule {
   constructor(private readonly prisma: PrismaService) {}
@@ -107,8 +117,9 @@ export class NewSubmissionRule implements NotificationRule {
     // One notification per author and type, so a batch of 200 villages is one message, not 200.
     const batches = new Map<string, Change[]>();
     for (const change of changes) {
-      if (change.action !== AuditAction.CREATE || !(change.entityType in REVIEWABLE)) continue;
-      const key = `${change.actorId}:${change.entityType}`;
+      if (!(change.entityType in REVIEWABLE)) continue;
+      if (change.action !== AuditAction.CREATE && !isVillageRestore(change)) continue;
+      const key = `${change.actorId}:${change.entityType}:${isVillageRestore(change) ? 'restore' : 'create'}`;
       batches.set(key, [...(batches.get(key) ?? []), change]);
     }
     if (batches.size === 0) return [];
@@ -130,8 +141,12 @@ export class NewSubmissionRule implements NotificationRule {
           type: NotificationType.SUBMISSION_PENDING,
           itemCount: batch.length,
           message: single
-            ? `New ${describe(first)} is waiting for review`
-            : `${batch.length} new ${REVIEWABLE[first.entityType]} submissions are waiting for review`,
+            ? isVillageRestore(first)
+              ? `Restored ${describe(first)} is waiting for review`
+              : `New ${describe(first)} is waiting for review`
+            : isVillageRestore(first)
+              ? `${batch.length} restored villages are waiting for review`
+              : `${batch.length} new ${REVIEWABLE[first.entityType]} submissions are waiting for review`,
         }));
     });
   }

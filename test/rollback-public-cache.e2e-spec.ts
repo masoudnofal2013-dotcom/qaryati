@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Role, AuditAction, VerificationStatus } from '../src/generated/prisma/client';
+import { Role, AuditAction, VerificationStatus, NotificationType } from '../src/generated/prisma/client';
 import { NotificationDispatcher } from '../src/modules/notifications/notification-dispatcher';
 import { createE2eApp, E2eContext } from './support/e2e-app';
 
@@ -69,8 +69,8 @@ describe('Rollback and public cache integration (e2e)', () => {
 
   it('invalidates cached public data on restore and keeps GeoJSON uncached', async () => {
     const editor = await ctx.createUser(Role.EDITOR);
-const admin = await ctx.createUser(Role.ADMIN);
-const reviewer = await ctx.createUser(Role.EDITOR);
+    const admin = await ctx.createUser(Role.ADMIN);
+    const reviewer = await ctx.createUser(Role.EDITOR);
     const governorate = await ctx.createGovernorate();
     const created = await ctx.http().post(base).set('Authorization', editor.auth)
       .send({ nameAr: `Rollback cache ${randomUUID()}`, nameEn: 'Original',
@@ -103,6 +103,16 @@ const reviewer = await ctx.createUser(Role.EDITOR);
       .set('Authorization', admin.auth)
       .send({ reason: 'Regression test', expectedUpdatedAt: verified.body.updatedAt }).expect(200);
     expect(restored.body.village).toMatchObject({ nameEn: 'Original', status: VerificationStatus.PENDING });
+
+    // The dispatcher runs asynchronously after commit; wait before inspecting notifications.
+    await ctx.app.get(NotificationDispatcher).idle();
+    const pendingNotifications = await ctx.prisma.notification.findMany({
+      where: { auditLogId: restored.body.versionId, type: NotificationType.SUBMISSION_PENDING },
+    });
+    expect(pendingNotifications).toEqual(expect.arrayContaining([
+      expect.objectContaining({ recipientId: reviewer.id, entityId: id }),
+    ]));
+    expect(pendingNotifications.some(n => n.recipientId === admin.id)).toBe(false);
 
     // A request started after restore completes must not receive the previous cached version.
     const hidden = await ctx.http().get(detail).expect(404);

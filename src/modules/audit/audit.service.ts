@@ -60,15 +60,16 @@ function toAuditRow(entry: AuditEntry) {
   };
 }
 
-/** Tells whoever listens for committed changes; published only if the transaction commits. */
-function announce(auditId: string, entry: AuditEntry) {
-  const { actorId, action, entityType, entityId, before, after } = entry;
+/** Observers receive the same redacted snapshots as the audit log. */
+function announce(auditId: string, data: ReturnType<typeof toAuditRow>) {
+  const { actorId, action, entityType, entityId, before, after } = data;
   recordChange({ auditId, actorId, action, entityType, entityId, before, after });
 }
 
 export async function writeAudit(tx: Prisma.TransactionClient, entry: AuditEntry) {
-  const row = await tx.auditLog.create({ data: toAuditRow(entry) });
-  announce(row?.id, entry);
+  const data = toAuditRow(entry);
+  const row = await tx.auditLog.create({ data });
+  if (row?.id) announce(row.id, data);
   return row;
 }
 
@@ -76,7 +77,7 @@ export async function writeAudit(tx: Prisma.TransactionClient, entry: AuditEntry
 export async function writeAuditMany(tx: Prisma.TransactionClient, entries: AuditEntry[]) {
   const rows = entries.map((entry) => ({ id: randomUUID(), ...toAuditRow(entry) }));
   const result = await tx.auditLog.createMany({ data: rows });
-  entries.forEach((entry, i) => announce(rows[i].id, entry));
+  rows.forEach((row) => announce(row.id, row));
   return result;
 }
 
