@@ -79,6 +79,18 @@ const PUBLIC_DETAIL_INCLUDE = {
   },
 } satisfies Prisma.VillageInclude;
 
+/** pg_trgm indexes need at least 3 characters; shorter terms use the plain ILIKE query. */
+export const MIN_TRIGRAM_SEARCH_LENGTH = 3;
+
+/**
+ * Number of letters and digits in the search term. pg_trgm only builds trigrams from letters
+ * and digits, so spaces, punctuation, Arabic diacritics and tatweel do not count.
+ */
+export function searchableLength(term: string): number {
+  // Tatweel (U+0640) is a Unicode "letter" (Lm) but only stretches a word, so drop it first.
+  return term.replace(/\u0640/g, '').match(/[\p{L}\p{N}]/gu)?.length ?? 0;
+}
+
 const SORT_COLUMNS: Record<VillageSortField, Prisma.Sql> = {
   nameAr: Prisma.sql`v."nameAr"`,
   nameEn: Prisma.sql`v."nameEn"`,
@@ -473,8 +485,16 @@ export class VillagesService {
   /**
    * Raw SQL search across the Arabic name, English name and every alternative or
    * historical name in "VillageName", with filters, sorting and pagination in one query.
-   * Written in SQL because the ORM cannot express "match the village OR any of its
-   * names" together with a window COUNT for the total in a single round trip.
+   *
+   * Arabic-aware (see docs/adr/ADR-arabic-search.md): both the stored names and the search
+   * term go through the same SQL function, qaryati_normalize(), which removes diacritics and
+   * tatweel and unifies hamza forms, ta marbuta / ha and alef maqsura / ya. So "بيت إجزا" and
+   * "بيت اجزا", or "سبسطية" and "سبسطيه", find the same villages.
+   *
+   * Each name source is a separate branch of a UNION, so every branch can use its own pg_trgm
+   * GIN index on qaryati_normalize(...). Terms shorter than 3 letters cannot use a trigram
+   * index, so they keep the previous plain ILIKE query (which is faster in that case).
+   *
    * Values are passed as parameters (tagged template), so the query is safe from SQL injection.
    */
   private async searchByAnyName(
@@ -482,32 +502,42 @@ export class VillagesService {
     search: string,
     verifiedOnly = false,
   ) {
-    const pattern = `%${search.replace(/[\\%_]/g, '\\$&')}%`;
-    const conditions: Prisma.Sql[] = [
-      Prisma.sql`(
-        v."nameAr" ILIKE ${pattern}
-        OR v."nameEn" ILIKE ${pattern}
-        OR EXISTS (
-          SELECT 1 FROM "VillageName" n
-          WHERE n."villageId" = v."id" AND n."name" ILIKE ${pattern}
-          ${
-            verifiedOnly
-              ? Prisma.sql`
-            AND n."status" = 'VERIFIED'
-            AND (
-              n."sourceId" IS NULL
-              OR EXISTS (
-                SELECT 1 FROM "Source" ns
-                WHERE ns."id" = n."sourceId"
-                  AND ns."status" = 'VERIFIED'
-              )
+    const escaped = search.replace(/[\\%_]/g, '\\$&');
+    const useTrigramIndex = searchableLength(search) >= MIN_TRIGRAM_SEARCH_LENGTH;
+
+    const publicNameFilter = verifiedOnly
+      ? Prisma.sql`
+          AND n."status" = 'VERIFIED'
+          AND (
+            n."sourceId" IS NULL
+            OR EXISTS (
+              SELECT 1 FROM "Source" ns
+              WHERE ns."id" = n."sourceId"
+                AND ns."status" = 'VERIFIED'
             )
-          `
-              : Prisma.empty
-          }
-        )
-      )`,
-    ];
+          )`
+      : Prisma.empty;
+
+    const matches = useTrigramIndex
+      ? Prisma.sql`
+          SELECT v."id" FROM "Village" v, term
+          WHERE qaryati_normalize(v."nameAr") LIKE term.pattern
+          UNION
+          SELECT v."id" FROM "Village" v, term
+          WHERE qaryati_normalize(v."nameEn") LIKE term.pattern
+          UNION
+          SELECT n."villageId" FROM "VillageName" n, term
+          WHERE qaryati_normalize(n."name") LIKE term.pattern
+          ${publicNameFilter}`
+      : Prisma.sql`
+          SELECT v."id" FROM "Village" v, term
+          WHERE v."nameAr" ILIKE term.raw_pattern OR v."nameEn" ILIKE term.raw_pattern
+          UNION
+          SELECT n."villageId" FROM "VillageName" n, term
+          WHERE n."name" ILIKE term.raw_pattern
+          ${publicNameFilter}`;
+
+    const conditions: Prisma.Sql[] = [Prisma.sql`TRUE`];
     if (query.governorateId) {
       conditions.push(
         Prisma.sql`v."governorateId" = ${query.governorateId}::uuid`,
@@ -540,8 +570,14 @@ export class VillagesService {
       query.order === 'desc' ? Prisma.sql`DESC` : Prisma.sql`ASC`;
 
     const rows = await this.prisma.$queryRaw<{ id: string; total: number }[]>`
+      WITH term AS (
+        SELECT '%' || qaryati_normalize(${escaped}) || '%' AS pattern,
+               '%' || ${escaped} || '%' AS raw_pattern
+      ),
+      matches AS (${matches})
       SELECT v."id", COUNT(*) OVER()::int AS "total"
       FROM "Village" v
+      JOIN matches m ON m."id" = v."id"
       WHERE ${Prisma.join(conditions, ' AND ')}
       ORDER BY ${SORT_COLUMNS[query.sortBy]} ${direction} NULLS LAST, v."id"
       LIMIT ${query.limit} OFFSET ${(query.page - 1) * query.limit}

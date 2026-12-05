@@ -20,6 +20,7 @@ import { ConfigModule } from '@nestjs/config';
 import { validateEnv } from './config/env.validation';
 
 import { RateLimitModule } from './common/rate-limit/rate-limit.module';
+import { PublicCacheModule } from './common/public-cache/public-cache.module';
 
 @Module({
   imports: [
@@ -43,6 +44,7 @@ import { RateLimitModule } from './common/rate-limit/rate-limit.module';
     EconomyModule,
     FacilitiesModule,
     DatabaseModule,
+    PublicCacheModule,
   ],
   controllers: [AppController],
   providers: [AppService],
