@@ -1,6 +1,6 @@
 # Village version history — measurement protocol
 
-Status: benchmark prepared; measured results pending. Do not report improvement percentages before measurements are available.
+Status: measured locally on 2026-12-05 before integrating the other bonus branches. No equivalent before/after baseline exists; do not present these results as a speedup or production throughput.
 
 The previous API did not have version listing/comparison/restore endpoints. There is no equivalent before/after latency baseline. Measure absolute latency and document the cost of the new functionality instead.
 
@@ -22,14 +22,6 @@ The opt-in E2E benchmark adds 1,000 synthetic full audit snapshots to its own fi
 
 Record the emitted `VERSION_HISTORY_BENCHMARK` JSON, tested commit, date, operating system, CPU, RAM, Node version and database deployment. Report mean, p50 and p95 in milliseconds. All requests must return 200 for the benchmark to complete. The measured time includes local Supertest HTTP overhead, authentication, application work and database access; it is not a production throughput or stress test. There are no hard latency thresholds. A larger history, deeper pages and concurrent workloads are separate experiments.
 
-| Operation | Samples | Mean (ms) | p50 (ms) | p95 (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| List | 30 | Pending | Pending | Pending |
-| Detail | 30 | Pending | Pending | Pending |
-| Compare | 30 | Pending | Pending | Pending |
-| Restore | 30 | Pending | Pending | Pending |
-
-
 ## Benchmark Results — December 5, 2026
 
 ### Environment
@@ -39,6 +31,8 @@ Record the emitted `VERSION_HISTORY_BENCHMARK` JSON, tested commit, date, operat
 - Database: PostgreSQL 17 (Docker)
 - ORM: Prisma 7.10.1
 - Database isolation: qaryati_test
+- Runtime: Node.js 26 project environment
+- Tested source: version-history branch before bonus integration (exact benchmark commit and RAM were not recorded in the output)
 
 ### Workload
 
@@ -66,7 +60,7 @@ Reusing the existing AuditLog table avoids introducing a separate version histor
 
 ### Limitations
 
-These results represent a local benchmark with synthetic data and a limited number of requests. They do not establish maximum throughput or performance under concurrent production traffic.
+These results represent a local benchmark with synthetic data and a limited number of requests. Hardware information is recorded in the supplied report, not independently verified in the benchmark log. Notifications and the public-cache integration were added later; these numbers should not be attributed to the final integrated build. They do not establish maximum throughput or performance under concurrent production traffic.
 
 ### Conclusion
 

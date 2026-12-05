@@ -33,7 +33,9 @@ The Dockerfile builds the application in a builder stage, has a migration stage,
 | --- | --- |
 | Auth | Registration, password verification and JWT issuance |
 | Users | Admin-managed account roles and active status |
-| Villages | Village records, alternative names and review workflow |
+| Villages | Village records, alternative names, review, bulk creation, map streaming, version history and rollback |
+| VillageProfile | Facade over existing village and content services |
+| Notifications | Private notifications, committed-event observer and delivery rules |
 | Geography | Nearby places and geocoding, cache and provider integration |
 | Sources | Source attribution, source lifecycle and verification |
 | Population | Population observations, conflict handling and aggregate reports |
@@ -42,7 +44,8 @@ The Dockerfile builds the application in a builder stage, has a migration stage,
 | Heritage | Cultural heritage items and moderation |
 | Economy | Economic activity records and moderation |
 | Facilities | Public facilities and moderation |
-| Audit | Shared transactional audit logging |
+| Audit | Shared transactional audit logging and redacted change collection |
+| PublicCache (cross-cutting) | Optional public JSON caching and HTTP write invalidation |
 | Database | Prisma client lifecycle and PostgreSQL access |
 
 The `src/common` and `src/config` directories contain cross-cutting infrastructure rather than independent business domains. `AppModule` composes modules. Domain controllers delegate to services; modules may use repositories or Prisma directly for persistence. This is a layered design, not a claim that every domain uses an identical repository implementation.
@@ -56,6 +59,15 @@ flowchart TD
     App --> Content["Landmarks / Heritage / Economy / Facilities"]
     App --> Shared["Common infrastructure / Audit"]
     App --> DB["DatabaseModule"]
+    App --> Profile["VillageProfile facade"]
+    Profile --> Core
+    Profile --> Evidence
+    Profile --> Content
+    App --> Notify["Notifications observer"]
+    Shared -. committed changes .-> Notify
+    Notify --> DB
+    App --> PublicCache["Optional public-response cache"]
+    PublicCache --> External
     Security --> DB
     Core --> DB
     Evidence --> DB
@@ -98,7 +110,7 @@ sequenceDiagram
 
 This sequence illustrates a typical successful authorized mutation and the rate-limit failure branch. Guard, validation, controller, and service exceptions are handled by the global exception filter; public requests need not have a token. CORS preflight is handled without consuming rate-limit counters.
 
-The request context uses Node.js `AsyncLocalStorage` to propagate a generated UUID to the audit service. Structured HTTP logs and error responses carry the same identifier. Audit data stores the actor, action, entity and relevant before/after values; known sensitive fields are redacted.
+The request context uses Node.js `AsyncLocalStorage` to propagate a generated UUID to the audit service. Structured HTTP logs and error responses carry the same identifier. Audit data stores the actor, action, entity and relevant before/after values; known sensitive fields are redacted in stored JSON and committed-event snapshots.
 
 ## 5. Persistence and consistency
 
@@ -108,6 +120,32 @@ Reviewable content is represented by verification states (PENDING, VERIFIED, REJ
 
 Database indexes should be selected against actual query patterns and validated through reproducible benchmarks. See the landmark index ADR and performance report rather than assuming an improvement from index creation alone.
 
+### 5.1 Bonus features and consistency boundaries
+
+The profile facade delegates to existing services, keeping domain visibility rules in one place. Its parallel section queries can observe different committed states. The population section slices retrieved history rather than guaranteeing bounded database reads. Bulk creation inserts up to 200 pending villages and their audit entries atomically; reference checks occur before the transaction and a repeated successful request can create duplicates. GeoJSON uses keyset batches of 500 villages with coordinates, excludes non-public data for visitors, and does not promise a single database snapshot across the stream.
+
+Arabic-aware substring search uses a SQL normalization function and three GIN expression indexes (`pg_trgm`). Short terms follow ILIKE. Prisma does not represent these expression indexes in its schema: preserve the committed migration and verify the indexes directly. The local `qaryati_test` database showed all five migrations applied, `pg_trgm` 1.6, an immutable normalization function, all three GIN indexes and the landmark composite index. The schema diff was empty; direct index checks remain important because Prisma does not model all database objects.
+
+Version history reuses full audit snapshots (Memento-style, not event sourcing). Staff can inspect/compare; ADMIN restores only whitelisted scalar fields for an existing village. Restore uses a serializable transaction and timestamp precondition, writes a new audit entry and sets PENDING. Village mutations check loaded timestamps, but ordinary PATCH has no mandatory client version token. Child records and historical copies of references are outside rollback scope. See the version history ADR for partial snapshot and concurrency limitations.
+
+### 5.2 Committed changes and notifications
+
+```mermaid
+flowchart TD
+    Mutation["Audited domain mutation"] --> Tx["Interactive Prisma transaction"]
+    Tx --> DB[("Content and audit row")]
+    Tx --> Collect["Collect redacted changes"]
+    DB --> Commit{"Commit succeeds?"}
+    Commit -->|Yes| Emit["CHANGES_COMMITTED"]
+    Commit -->|No| Discard["Discard collected changes"]
+    Collect -. after successful commit .-> Emit
+    Emit --> Rules["Notification rules"]
+    Rules --> Delivery["Async delivery and bounded retries"]
+    Delivery --> Notifications[("Notification rows")]
+```
+
+Notification rules handle review outcomes and new submissions, including pending village restores. Recipient IDs come from server-side roles and audit authorship; the actor is excluded from new-submission/restore notifications. The notification API filters by the signed-in recipient. The event observer collects audit changes within each interactive transaction, and emits only after commit. This is distinct from the HTTP cache invalidation observer. Delivery is not awaited by the request; retries and uniqueness suppress duplicate rows, and normal shutdown drains pending deliveries. A crash or exhausted retries can still lose notifications. A durable transactional outbox is a future improvement, not implemented here.
+
 ## 6. External integration and resilience
 
 Nominatim is accessed through the geocoding service/provider boundary, with timeout, retry and rate-limit behavior. Redis caches geocoding results to reduce external calls; a cache failure can be handled separately from provider failures.
@@ -116,12 +154,20 @@ Redis also stores atomic fixed-window HTTP rate-limit counters. The authenticati
 
 The initial limits (10 authentication requests/minute and 1,200 general requests/minute per IP) are policy choices and should be evaluated with performance testing. Current IP handling assumes direct connections; a reverse-proxy deployment requires a carefully configured trusted-proxy policy.
 
+### 6.1 Optional public-response cache
+
+The separate Redis public cache is disabled by default. Opt-in experiments use cache-aside with versioned tag keys; successful HTTP writes invalidate mapped tags and await the observer before returning. Village changes, source changes and restore invalidate all tags. Population, history and content mutations also invalidate the village tag for dependent counts. Staff, history snapshots, profile responses and GeoJSON streams do not use this cache.
+
+The invalidation is not atomic with the PostgreSQL commit. Redis failure, process termination or overlapping reads can leave stale data. Cache lookup failure falls back to PostgreSQL, but if the global Redis limiter fails, it rejects requests with 503. Keep public caching off for strict moderation visibility. Geocoding caching is unaffected. The configured TTL limits the life of an individual cached entry, not a strict bound on all stale observations.
+
 ## 7. Security boundaries
 
 - JWT authenticates the caller; database-backed current role and active status determine authorization.
 - DTO validation rejects unexpected properties and invalid inputs.
 - Password hashes and raw credentials are not intended for API responses or logs.
-- Audit writes are tied to the domain transaction for audited operations.
+- Audit writes are tied to the domain transaction for audited operations. Event snapshots use the same redacted JSON.
+- Staff version history and rollback require role checks; notification reads/mutations are recipient-scoped.
+- Public response caching is off by default to preserve live moderation checks.
 - CORS limits browser-readable cross-origin responses; it does not authenticate callers.
 - Global error handling conceals internal error details for server failures.
 - `.env` and `.env.test` are local secrets-bearing files; examples contain placeholders.
@@ -153,5 +199,12 @@ E2E tests run against an isolated PostgreSQL database and Redis logical database
 - [External geocoding integration](adr/external-geocoding-integration.md)
 - [Review workflow for conflicting data](adr/review-workflow-for-conflicting-data.md)
 - [Landmark composite index](adr/ADR-landmarks-composite-index.md)
+- [Arabic search](adr/ADR-arabic-search.md)
+- [Public response cache](adr/ADR-public-api-caching.md)
+- [Village profile facade](adr/ADR-village-profile-facade.md)
+- [Bulk creation](adr/ADR-bulk-village-creation.md)
+- [Map streaming](adr/ADR-village-map-streaming.md)
+- [Notifications](adr/ADR-notifications-observer.md)
+- [Version history and rollback](adr/village-version-history.md)
 
 See the [project README](../README.md), [domain API documentation](api/), and [performance report](performance-report.md) for implementation and operation details.

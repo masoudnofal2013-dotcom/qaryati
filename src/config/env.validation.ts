@@ -34,11 +34,21 @@ export function validateEnv(config: Record<string, unknown>) {
     }
   }
 
-const jwtSecret = String(config.JWT_SECRET ?? '');
+  const jwtSecret = String(config.JWT_SECRET ?? '');
 
-if (!/^[a-f0-9]{64}$/i.test(jwtSecret)) {
-  throw new Error('Invalid JWT_SECRET');
-}
+  if (!/^[a-f0-9]{64}$/i.test(jwtSecret)) {
+    throw new Error('Invalid JWT_SECRET');
+  }
+
+  const publicCacheEnabled = String(config.PUBLIC_CACHE_ENABLED ?? 'false');
+  if (!['true', 'false'].includes(publicCacheEnabled)) {
+    throw new Error('Invalid PUBLIC_CACHE_ENABLED');
+  }
+
+  const publicCacheTtl = Number(config.PUBLIC_CACHE_TTL_SECONDS ?? 60);
+  if (!Number.isInteger(publicCacheTtl) || publicCacheTtl < 1 || publicCacheTtl > 3600) {
+    throw new Error('Invalid PUBLIC_CACHE_TTL_SECONDS');
+  }
 
   return {
     ...config,
@@ -47,5 +57,7 @@ if (!/^[a-f0-9]{64}$/i.test(jwtSecret)) {
     DATABASE_URL: databaseUrl,
     REDIS_URL: redisUrl,
     JWT_SECRET: jwtSecret,
+    PUBLIC_CACHE_ENABLED: publicCacheEnabled,
+    PUBLIC_CACHE_TTL_SECONDS: String(publicCacheTtl),
   };
 }

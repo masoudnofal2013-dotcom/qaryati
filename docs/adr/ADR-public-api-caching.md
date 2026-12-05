@@ -1,6 +1,6 @@
 # ADR: Redis cache for public read endpoints, invalidated by content events (Observer)
 
-- **Status:** Proposed. Touches `app.module.ts` (shared), needs Member 1's approval
+- **Status:** Implemented on local integration review branch as opt-in only; final PR/CI approval pending
 - **Date:** 2026-12-05
 - **Author:** Member 3
 - **Related:** `src/common/public-cache/*`, `test/public-cache.e2e-spec.ts`, `k6/read-public-cache.js`,
@@ -13,21 +13,21 @@ landmarks, the population report by governorate. These responses change only whe
 admin approves content, which is rare. Even so, every request reaches PostgreSQL. The governorate report
 alone aggregates every population record (53–87 ms on the performance dataset) on each call.
 
-The cache must never show a visitor content that is no longer public. Editing approved content sends it back
-to `PENDING`, and from that moment visitors must get 404, not the old cached copy.
+The moderation requirement is that visitors must not see content that is no longer public. Editing approved content sends it back
+to `PENDING`. The experimental Redis cache cannot guarantee strict visibility across failures and concurrent reads, so the integrated default is disabled.
 
 ## Options considered
 
 | Option | Pros | Cons |
 |---|---|---|
-| **A. Cache-aside in Redis, versioned tag keys, invalidated by events from write requests** | One global interceptor, no change in services; invalidation is O(1); stale data only for writes made outside the API (limited by TTL) | Coarse invalidation (a write clears the whole tag) |
+| **A. Cache-aside in Redis, versioned tag keys, invalidated by events from write requests** | One global interceptor, no change in services; invalidation is O(1); versioned keys reduce stale fills after successful invalidation | Coarse invalidation; database commit and Redis invalidation are not atomic |
 | B. TTL only | Simplest | Visitors may see unapproved or rejected content for up to TTL. Not acceptable for a review workflow |
 | C. `@nestjs/cache-manager` per route | Library support | Its invalidation deletes keys one by one, so we would have to track every cached URL; no tags |
 | D. HTTP caching (`Cache-Control`, ETag) only | No server state | Browsers/proxies keep the old copy after a change and we cannot clear it |
 
 ## Decision
 
-**Option A**, built with the **Observer pattern**:
+**Option A**, built with the **Observer pattern**, available only when explicitly enabled for local experiments:
 
 - **Subject:** `ContentEvents`. `ContentChangeInterceptor` publishes a `ContentChangedEvent { tags, method, path }`
   after any successful `POST/PATCH/PUT/DELETE` that changes public data (`cache-routes.ts` maps routes to tags).
@@ -36,39 +36,35 @@ to `PENDING`, and from that moment visitors must get 404, not the old cached cop
 - **Read side:** `PublicCacheInterceptor` caches only `GET` + `@Public()` routes listed in `READ_ROUTES`,
   under `qaryati:public-cache:<tag>:<version>:<url>`. A Lua script reads the version and the entry in one round
   trip. After a version bump the old keys are never read again and expire by TTL (60 s by default).
-- **Read-your-writes:** the event is awaited before the write response is sent, so the next request already
-  sees the new version.
+- **Post-write invalidation:** the event is awaited before the HTTP response is sent. When invalidation succeeds, subsequent lookups use the new version. Invalidation failures are logged and swallowed; overlapping reads and process failure can still expose stale responses.
 - **Editors and admins bypass the cache.** They can see `PENDING` content, so their responses must never be
   stored or served to visitors.
 - **Errors are not cached** (only successful responses go through the save step).
-- **Fail-open:** Redis timeouts are 300 ms. If Redis is down the API reads from PostgreSQL and logs one warning
-  every 30 s.
+- **Cache fail-open:** Redis command timeouts are 300 ms. Cache lookup failure falls back to PostgreSQL, with throttled warnings. The independent global rate limiter fails closed (503) if its Redis connection is unavailable; a complete Redis outage does not guarantee API availability.
 - `X-Cache: HIT | MISS | BYPASS` shows what happened, for testing and for k6.
 
-Tags are coarse on purpose: `villages`, `population`, `history`, `sources`, `content`. Verifying, rejecting or
-geocoding a village, and any change to a source, clear all tags, because they change what is public in
-several places.
+Tags are coarse on purpose: `villages`, `population`, `history`, `sources`, `content`. Village mutations (including restore) and source mutations invalidate all tags. Population, history and content mutations also invalidate `villages` to refresh dependent counts. Route matching is case-insensitive. GeoJSON streaming, profile responses and staff version history are outside the public-cache allowlist.
 
 ## Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PUBLIC_CACHE_ENABLED` | `true` (`false` when `NODE_ENV=test`) | Turn the cache on/off |
-| `PUBLIC_CACHE_TTL_SECONDS` | `60` (1–3600) | Upper bound on staleness for changes made outside the API |
+| `PUBLIC_CACHE_ENABLED` | `false` in all environments | Explicit `true` opts into local experiments; not recommended for production |
+| `PUBLIC_CACHE_TTL_SECONDS` | `60` (1–3600) | Lifetime of an individual entry; not a strict consistency guarantee |
 
 ## Verification
 
-- 61 unit tests: route→tag mapping, the event subject, the store (fake Redis), both interceptors.
+- The post-hardening local run passed 65 unit tests: route→tag mapping, the event subject, the store (fake Redis), both interceptors.
 - e2e test `test/public-cache.e2e-spec.ts` (Redis DB 1): MISS → HIT with the same body; editor gets BYPASS;
   editor edits a verified village → visitor immediately gets **404 MISS**, not the cached copy.
-- Checked against a real Redis: TTL and version bump, errors not cached, Redis stopped → API still answers.
+- Five public-cache E2E tests and the rollback/cache/notifications E2E regression passed locally with real Redis and PostgreSQL. The regression verifies detail/list/population invalidation, independent review and uncached GeoJSON in normal operation. Store-level failure tests do not establish full API availability during a Redis outage.
 - Load: `k6/read-public-cache.js` with the cache off and on, same data and rate (results in the performance report).
 
 ## Consequences
 
-- Changes made directly in the database (seed scripts, `psql`) are visible after at most the TTL.
+- Direct database writes bypass HTTP invalidation. Failed invalidation or crashes can leave cached content visible; the TTL governs individual entries, not a strict freshness guarantee. Keep caching off for strict moderation visibility. Clear only the public-cache namespace before re-enabling local experiments after changes made while it was disabled.
 - Creating a village does not clear the cache: new content is `PENDING` and invisible to visitors until verified,
   and verifying it does clear the cache.
 - A busy editing period lowers the hit ratio (each approved change clears a tag). That is acceptable for this read-heavy API.
-- `X-Cache` must be added to CORS `exposedHeaders` if a browser client needs to read it (setup file owned by Member 1).
-- Memory is bounded by TTL × distinct public URLs requested.
+- `X-Cache` is included in CORS `exposedHeaders` in the integration configuration.
+- TTL limits entry lifetime, but memory grows with distinct URLs and versions. No hard cache memory budget or strict distributed consistency mechanism is implemented.

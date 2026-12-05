@@ -33,7 +33,7 @@ export function setupApp(
       origin: origins,
       methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization'],
-      exposedHeaders: ['X-Request-ID', 'Retry-After'],
+      exposedHeaders: ['X-Request-ID', 'Retry-After', 'X-Cache'],
       credentials: false,
       maxAge: 600,
     });

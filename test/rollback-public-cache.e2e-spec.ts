@@ -1,3 +1,5 @@
+import './enable-public-cache';
+
 import { randomUUID } from 'node:crypto';
 import { Role, AuditAction, VerificationStatus, NotificationType } from '../src/generated/prisma/client';
 import { NotificationDispatcher } from '../src/modules/notifications/notification-dispatcher';
@@ -7,7 +9,6 @@ import { createE2eApp, E2eContext } from './support/e2e-app';
 describe('Rollback and public cache integration (e2e)', () => {
   let ctx: E2eContext;
   let villageId: string | undefined;
-  const previousCacheFlag = process.env.PUBLIC_CACHE_ENABLED;
   const base = '/api/v1/villages';
 
   beforeAll(async () => {
@@ -16,26 +17,21 @@ describe('Rollback and public cache integration (e2e)', () => {
         new URL(process.env.REDIS_URL ?? '').pathname !== '/1') {
       throw new Error('Rollback cache tests require qaryati_test and Redis DB 1');
     }
-    process.env.PUBLIC_CACHE_ENABLED = 'true';
     ctx = await createE2eApp();
   }, 30000);
 
   afterAll(async () => {
     try {
       if (ctx) {
-        try {
-          // Wait for asynchronous observers before removing the test fixtures.
-          await ctx.app.get(NotificationDispatcher).idle();
-          if (villageId) {
-            await ctx.prisma.notification.deleteMany({ where: { entityType: 'Village', entityId: villageId } });
-          }
-        } finally {
-          await ctx.close();
+        // Wait for asynchronous observers before removing the test fixtures.
+        await ctx.app.get(NotificationDispatcher).idle();
+        if (villageId) {
+          await ctx.prisma.notification.deleteMany({ where: { entityType: 'Village', entityId: villageId } });
         }
       }
     } finally {
-      if (previousCacheFlag === undefined) delete process.env.PUBLIC_CACHE_ENABLED;
-      else process.env.PUBLIC_CACHE_ENABLED = previousCacheFlag;
+      if (ctx) await ctx.close();
+      delete process.env.PUBLIC_CACHE_ENABLED;
     }
   }, 30000);
 

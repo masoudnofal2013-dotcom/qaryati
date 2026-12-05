@@ -4,7 +4,7 @@ A REST API for organizing, sourcing, and reviewing information about Palestinian
 
 **Advanced Software Engineering — An-Najah National University — Fall 2026**
 
-Qaryati models village identities, geography, population records, history, cultural heritage, landmarks, economic activities, and public facilities. It supports a moderated contribution workflow, source attribution, and conflict-aware population reporting. Public reads expose verified content according to the applicable village and source visibility rules.
+Qaryati models village identities, geography, population records, history, cultural heritage, landmarks, economic activities, and public facilities. It supports a moderated contribution workflow, source attribution, and conflict-aware population reporting. Public reads expose verified content according to the applicable village and source visibility rules. The integrated bonus features add Arabic-aware search, village profiles, bulk creation, GeoJSON maps, staff version history and rollback, private notifications, and an optional public-response cache.
 
 ## Technology stack
 
@@ -12,7 +12,8 @@ Qaryati models village identities, geography, population records, history, cultu
 | --- | --- |
 | Runtime and framework | Node.js 26, NestJS 12, TypeScript |
 | Relational persistence | PostgreSQL 17, Prisma 7.10.1, parameterized raw SQL |
-| Cache and rate limiting | Redis 7.4, ioredis |
+| Cache and rate limiting | Redis 7.4, ioredis (public-response cache opt-in) |
+| Internal events | NestJS EventEmitter2, transaction-scoped change collection |
 | Authentication | JWT (HS256), bcrypt |
 | API documentation | OpenAPI / Swagger UI |
 | External service | OpenStreetMap Nominatim |
@@ -33,6 +34,11 @@ flowchart TD
     Prisma --> PG[("PostgreSQL")]
     Services --> Audit["Central audit service"]
     Audit --> Prisma
+    Prisma -. committed audited changes .-> Events["Notification observer"]
+    Events --> Prisma
+    Controllers --> Profile["Profile facade / version history / bulk / map"]
+    Profile --> Services
+    Security -. optional public cache .-> PublicCache[("Redis public cache")]
     Services --> Geo["Geocoding service"]
     Geo --> Cache[("Redis cache")]
     Geo --> Nominatim["Nominatim API"]
@@ -169,9 +175,17 @@ Copy the provided examples; do not commit `.env`, `.env.test`, real passwords, o
 | `JWT_SECRET` | Random 32-byte secret encoded as 64 hexadecimal characters |
 | `CORS_ORIGINS` | Comma-separated allowed browser origins |
 | `SWAGGER_ENABLED` | Explicitly enables Swagger in production-mode execution |
+| `PUBLIC_CACHE_ENABLED` | `false` by default; `true` only for explicit local performance experiments |
+| `PUBLIC_CACHE_TTL_SECONDS` | Public-response cache TTL, integer 1–3600 (default 60) |
 | `SEED_PASSWORD` | Temporary local-only credential used by the development seed |
 
 Docker Compose supplies container-network database and Redis URLs (`postgres`, `redis`); the host environment uses `localhost`. PostgreSQL data persists in the named Docker volume.
+
+### Public-response cache policy
+
+Keep `PUBLIC_CACHE_ENABLED=false` for normal operation. Public JSON reads then reach PostgreSQL and apply the live visibility rules. The optional Redis cache uses versioned tag keys and invalidates on successful mapped HTTP writes, including rollback. Staff history, staff reads and GeoJSON streams are not cached. Profile responses are not in the cache allowlist. `X-Cache` reports HIT, MISS or BYPASS when applicable and is exposed by CORS.
+
+PostgreSQL commits and Redis invalidation are not atomic. A failed invalidation, a crash or an overlapping read can expose stale data when this experimental cache is enabled. Direct database writes also bypass HTTP invalidation. Do not enable it in a deployment requiring strict public visibility; the TTL is not a strict consistency guarantee. Geocoding caching and rate limiting remain active independently. Clear only the public-cache namespace or use isolated Redis before re-enabling experiments; never flush shared Redis databases.
 
 ## API overview
 
@@ -182,6 +196,12 @@ All application endpoints use `/api/v1`. The complete method list, request schem
 | Authentication | `/auth/register`, `/auth/login`, `/auth/me` |
 | Users | `/users`, `/users/{id}`, `/users/{id}/role`, `/users/{id}/status` |
 | Villages | `/villages`, `/villages/{id}`, `/villages/{id}/names` |
+| Village profile | `GET /villages/{id}/profile` |
+| Bulk creation | `POST /villages/bulk` |
+| Village map | `GET /villages/geojson` |
+| Version history | `GET /villages/{id}/versions`, `GET /villages/{id}/versions/{versionId}`, `GET /villages/{id}/versions/compare` |
+| Rollback | `POST /villages/{id}/versions/{versionId}/restore` |
+| Notifications | `GET /notifications`, `GET /notifications/unread-count`, `PATCH /notifications/read-all`, `PATCH /notifications/{id}/read`, `DELETE /notifications/{id}` |
 | Geography | `/villages/{id}/geocode`, `/villages/{villageId}/nearby` |
 | Sources | `/sources`, `/sources/{id}` |
 | Population | `/villages/{villageId}/population`, `/population/stats/by-governorate` |
@@ -192,6 +212,15 @@ All application endpoints use `/api/v1`. The complete method list, request schem
 | Facilities | `/villages/{villageId}/facilities` |
 
 Reviewable resources expose verification and rejection operations. Consult their Swagger entries or module documentation for the exact HTTP methods and paths.
+
+### Integrated bonus features
+
+- **Arabic search:** parameterized SQL normalizes common Arabic spelling variants for search terms with at least three searchable letters/digits. Shorter terms use the original ILIKE path; percent, underscore and backslash are treated literally. Three GIN expression indexes use `pg_trgm`.
+- **Village profile:** a facade combines the village and six content sections (up to ten entries per section with totals), respecting the caller's visibility. Parallel reads are not a single database snapshot; population history is sliced after retrieval.
+- **Bulk creation:** ADMIN/EDITOR can submit 1–200 villages in one request (1 MB JSON body limit on this route). Inserts and audit entries are atomic and new villages are PENDING; retrying a successful request is not idempotent. Reference validation is performed before the insert transaction.
+- **GeoJSON:** streams a FeatureCollection of villages with coordinates, in batches, using `[longitude, latitude]`. Visitors see eligible public villages; authorized staff can see other statuses. The stream is not a single transaction snapshot and is excluded from public caching.
+- **Version history:** ADMIN/EDITOR may list, inspect and compare complete historical village snapshots. Only ADMIN may restore an eligible version, with a reason and the current `expectedUpdatedAt`. Restore creates a new PENDING revision and audit entry; a separate eligible reviewer must approve it. Related child records and deleted villages are not restored. See the [API contract](docs/api/village-versions.md).
+- **Notifications:** signed-in users manage only their own notifications. Committed creates and village restores notify active editors/admins other than the actor; review outcomes notify relevant active authors. Delivery is asynchronous and best-effort, with bounded retries and deduplication, not durable across crashes. Ordinary UPDATE operations do not trigger new-submission notifications.
 
 ### Authentication and authorization
 
@@ -214,9 +243,9 @@ For a local demonstration, open Swagger UI, execute `POST /api/v1/auth/login` wi
 - DTO validation rejects unknown properties.
 - Every HTTP request receives a server-generated `X-Request-ID`.
 - Structured HTTP logs contain request IDs, method, route, status and elapsed time, without logging raw credentials or request bodies.
-- Audited mutations record the actor, entity, action, before/after values and request ID as part of the database transaction.
+- Audited mutations record the actor, entity, action, before/after values and request ID as part of the database transaction. Known sensitive keys are redacted in both the stored audit JSON and the committed-change event payload.
 - Redis-backed fixed-window rate limits: 10 login/register requests combined per IP per 60 seconds; 1,200 other requests per IP per 60 seconds. Excess requests receive HTTP 429 with `Retry-After`. If the limiter's Redis connection fails, requests are rejected with HTTP 503.
-- CORS allows configured browser origins and exposes the request ID and retry headers. It is not a substitute for access control.
+- CORS allows configured browser origins and exposes the request ID, retry and X-Cache headers. It is not a substitute for access control.
 - Internal server error responses do not expose stack traces.
 
 Example standardized error:
@@ -286,7 +315,7 @@ npm audit --omit=dev
 
 The E2E suites exercise real database persistence, password handling, JWTs, role enforcement, account deactivation, audit records, request ID correlation, rate limits and CORS. Permission tests also exercise HTTP guards with mocked services. Live external geocoding tests are separate from the normal deterministic test run.
 
-**Integration checkpoint (27 November 2026):** 249 unit/permission tests passed, 3 live tests skipped, and 24 E2E tests passed in the local runs. GitHub Actions completed successfully. These counts describe the checkpoint, not a guarantee of current or final test totals.
+**Integration checkpoint (5 December 2026):** the combined bonus branches passed 438 unit/permission tests and 92 E2E tests. Subsequent targeted runs passed 65 public-cache unit tests, 5 public-cache E2E tests, the rollback/cache/notification regression test, 3 audit-event tests, 41 notification-related unit/permission tests and 24 notification E2E tests. These targeted counts overlap earlier suites and must not be summed. Seven live geocoding tests passed earlier on the version-history branch. A full post-hardening run and Docker/CI validation remain required. The test database has all five migrations, the three Arabic-search GIN indexes, the landmark composite index and `pg_trgm` 1.6; Prisma migrate diff returned an empty migration.
 
 ### CI pipeline
 
@@ -299,6 +328,25 @@ The E2E suites exercise real database persistence, password handling, JWTs, role
 - [k6 instructions and workloads](k6/README.md)
 - [Performance report](docs/performance-report.md)
 - [Nominatim integration decision](docs/adr/external-geocoding-integration.md)
+- [Bonus feature performance report](docs/performance-bonus-features.md)
+- [Version history benchmark](docs/performance/village-version-history.md)
+
+The version-history benchmark recorded p95 latencies of 17.40 ms (list), 8.10 ms (detail), 9.55 ms (compare) and 36.47 ms (restore) with 1,002 initial history records and 30 sequential measured calls per operation. These are pre-bonus-integration local results, not production throughput claims. The team reports separate Arabic-search, public-cache and other bonus-feature measurements in their original reports. The optional cache results apply to cache-enabled experiments only; the integrated default is disabled.
+
+Optional local commands (with the isolated test environment):
+
+```powershell
+npm run test:geocoding:live
+npm run test:performance
+$env:VERSION_HISTORY_BENCHMARK = '1'
+try {
+    npm run test:e2e -- --runInBand village-versions -t "measures version history endpoints"
+} finally {
+    Remove-Item Env:VERSION_HISTORY_BENCHMARK -ErrorAction SilentlyContinue
+}
+```
+
+Run live tests only when needed; do not run synthetic performance seed scripts against a real dataset.
 
 Use the same data, workload, request limits, and environment for before/after comparisons. Record any rate-limited responses rather than treating them as successful application operations. Follow the project's live geocoding instructions and provider usage policy when making real external calls. Final benchmark results should come from the maintained performance report.
 
@@ -312,6 +360,15 @@ Use the same data, workload, request limits, and environment for before/after co
 | [Geocoding ADR](docs/adr/external-geocoding-integration.md) | External service and caching |
 | [Review workflow ADR](docs/adr/review-workflow-for-conflicting-data.md) | Review and conflicting information |
 | [Landmark index ADR](docs/adr/ADR-landmarks-composite-index.md) | Index design and performance rationale |
+| [Village content API](docs/api/village-content.md) | Landmarks, heritage, economy and facilities |
+| [Village versions API](docs/api/village-versions.md) | Snapshot history, comparison and transactional rollback |
+| [Version history ADR](docs/adr/village-version-history.md) | Memento-style audit snapshots and concurrency |
+| [Arabic search ADR](docs/adr/ADR-arabic-search.md) | Normalization and expression indexes |
+| [Public cache ADR](docs/adr/ADR-public-api-caching.md) | Opt-in cache, invalidation and limitations |
+| [Village profile ADR](docs/adr/ADR-village-profile-facade.md) | Facade pattern |
+| [Bulk creation ADR](docs/adr/ADR-bulk-village-creation.md) | Atomic inserts and batch audit |
+| [Map streaming ADR](docs/adr/ADR-village-map-streaming.md) | Batched GeoJSON |
+| [Notifications ADR](docs/adr/ADR-notifications-observer.md) | Committed events and best-effort delivery |
 
 ## Team workflow
 

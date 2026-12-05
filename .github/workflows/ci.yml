@@ -84,6 +84,8 @@ jobs:
           REDIS_URL=redis://localhost:6379/1
           CORS_ORIGINS=http://localhost:5173,http://localhost:4200
           SWAGGER_ENABLED=false
+          PUBLIC_CACHE_ENABLED=false
+          PUBLIC_CACHE_TTL_SECONDS=60
           EOF
 
           printf 'JWT_SECRET=%s\n' "$(node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))")" >> .env.test
@@ -96,6 +98,9 @@ jobs:
 
       - name: Apply database migrations
         run: npx prisma migrate deploy
+
+      - name: Verify migration status
+        run: npx prisma migrate status
 
       - name: Build application
         run: npm run build

@@ -1,6 +1,6 @@
 # ADR: Village version history and rollback
 
-- Status: Accepted for the version-history feature; integration with the separate public-response cache is pending review.
+- Status: Implemented; local integration with cache and notifications verified under normal operating conditions; final PR/CI approval pending.
 - Date: 2026-12-05
 - Area: Villages, audit, authorization, data integrity
 
@@ -31,10 +31,10 @@ Village update, delete, review and geocoding now also check the loaded row's upd
 - The audit JSON payload grows for geocoding; history listing reads JSON to determine snapshot completeness. Deep offset pagination and sorting/counting large histories have costs. Measure before adding an index or a snapshot metadata column.
 - History is limited to retained, complete audit entries. Older partial records are visible but not restorable; seeded rows may have no recorded versions. Audit retention must consider version-history needs. This is not a cryptographically tamper-proof archive.
 - Historical foreign keys may no longer be valid; restore fails instead of inventing or silently substituting data.
-- A restored village stays hidden from public readers until a different authorized reviewer approves it and all existing visibility rules hold. If a separate public-response cache is merged, restore must participate in its invalidation/visibility contract, including cached child content and lists. Do not cache staff history as public data. This integration is not verified by this ADR.
+- A restored village stays hidden from public readers until a different authorized reviewer approves it and all existing visibility rules hold. Restore now invalidates all optional public-cache tags and emits a committed change used for pending-review notifications. The cache is off by default because invalidation is not atomic with PostgreSQL; notification delivery remains best-effort. Staff history is not cached. The integrated regression verifies normal-operation visibility, independent review and notification delivery, not crash consistency.
 
 ## Verification
 
 Build, snapshot tests, village service tests, and nine version-history E2E tests passed in the local run on 2026-12-05, with 285 unit/permission tests, 34 E2E tests and seven opt-in live geocoding tests successful overall before the documentation additions. The tests cover permissions, complete/partial snapshots, same-village scope, restore and audit, review separation, stale restore and concurrent restore, geocoding snapshots and stale provider results, and competing restore/review.
 
-The OpenAPI schema test and opt-in benchmark added in the documentation stage must be run on the integrated version. See [API contract](../api/village-versions.md) and [measurement protocol](../performance/village-version-history.md).
+The OpenAPI schema test and opt-in benchmark passed before bonus integration. The combined branch subsequently passed the version-history E2E suite, the whole-app Swagger test and the rollback/cache/notification regression. A full post-hardening run and Docker/CI verification are still required. See [API contract](../api/village-versions.md) and [measurement protocol](../performance/village-version-history.md).
