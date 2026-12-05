@@ -16,8 +16,10 @@ import { EconomyModule } from './modules/economy/economy.module';
 import { FacilitiesModule } from './modules/facilities/facilities.module';
 import { DatabaseModule } from './database/database.module';
 import { VillageProfileModule } from './modules/village-profile/village-profile.module';
+import { NotificationsModule } from './modules/notifications/notifications.module';
 
 import { ConfigModule } from '@nestjs/config';
+import { EventEmitterModule } from '@nestjs/event-emitter';
 import { validateEnv } from './config/env.validation';
 
 import { RateLimitModule } from './common/rate-limit/rate-limit.module';
@@ -25,6 +27,7 @@ import { RateLimitModule } from './common/rate-limit/rate-limit.module';
 @Module({
   imports: [
     RateLimitModule,
+    EventEmitterModule.forRoot(),
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: process.env.NODE_ENV === 'test' ? '.env.test' : '.env',
@@ -44,6 +47,7 @@ import { RateLimitModule } from './common/rate-limit/rate-limit.module';
     EconomyModule,
     FacilitiesModule,
     VillageProfileModule,
+    NotificationsModule,
     DatabaseModule,
   ],
   controllers: [AppController],

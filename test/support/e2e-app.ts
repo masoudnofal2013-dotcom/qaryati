@@ -64,6 +64,11 @@ export async function createE2eApp() {
       return prisma.governorate.create({ data: { id, nameAr: `محافظة ${id}`, nameEn: `Governorate ${id}` } });
     },
 
+    /** For sources a test creates through the API. */
+    trackSource(id: string) {
+      sourceIds.push(id);
+    },
+
     async createSource(status: VerificationStatus = VerificationStatus.VERIFIED) {
       const source = await prisma.source.create({
         data: { title: `E2E source ${randomUUID()}`, type: SourceType.BOOK, status },
