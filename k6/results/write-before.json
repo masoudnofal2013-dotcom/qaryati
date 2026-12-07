@@ -183,7 +183,7 @@
         }
     },
     "setup_data": {
-        "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjI4YjQxZC1jNDc3LTQ2YjEtODcwYi01N2U4N2EyOTdjZjEiLCJpYXQiOjE3OTU4NjQ4MTEsImV4cCI6MTc5NTg2NTcxMX0.FL_N5UmjTdEK6uIPDKJED-mzbNKeK6VwWReGCO2uV0Y",
+        "token": "[REDACTED_JWT]",
         "villageIds": [
             "e70f30d1-59a0-4e32-8f21-000000000065",
             "e70f30d1-59a0-4e32-8f21-000000000067",
