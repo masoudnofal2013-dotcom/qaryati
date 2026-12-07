@@ -1,15 +1,29 @@
 import { NestFactory } from '@nestjs/core';
+import { ConfigService } from '@nestjs/config';
+
 import { AppModule } from './app.module';
 import { setupApp } from './config/setup-app';
+import { setupSwagger } from './config/setup-swagger';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
-  setupApp(app);
+  const config = app.get(ConfigService);
+
+  setupApp(app, {
+    enableRateLimit: true,
+  });
+
+  if (
+    config.get<string>('NODE_ENV') !== 'production' ||
+    config.get<string>('SWAGGER_ENABLED') === 'true'
+  ) {
+    setupSwagger(app);
+  }
 
   app.enableShutdownHooks();
 
-  await app.listen(process.env.PORT ?? 3000);
+  await app.listen(config.getOrThrow<number>('PORT'));
 }
 
 void bootstrap();

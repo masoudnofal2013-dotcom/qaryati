@@ -79,6 +79,12 @@ enum FacilityType {
   OTHER
 }
 
+enum NotificationType {
+  SUBMISSION_PENDING
+  CONTENT_VERIFIED
+  CONTENT_REJECTED
+}
+
 enum AuditAction {
   CREATE
   UPDATE
@@ -99,6 +105,7 @@ model User {
   auditLogs            AuditLog[]
   submittedPopulations PopulationRecord[] @relation("PopulationSubmitter")
   reviewedPopulations  PopulationRecord[] @relation("PopulationReviewer")
+  notifications        Notification[]
 }
 
 model Governorate {
@@ -273,7 +280,10 @@ model Landmark {
   createdAt   DateTime           @default(now())
   updatedAt   DateTime           @updatedAt
 
-  @@index([villageId])
+  // Serves the landmark list (filter by village + status, sorted by name) straight from the
+  // index — see docs/adr/ADR-landmarks-composite-index.md. It also covers queries on
+  // villageId alone (leading column), so it replaces the old single-column villageId index.
+  @@index([villageId, status, name])
 }
 
 model HeritageItem {
@@ -340,4 +350,26 @@ model AuditLog {
 
   @@index([entityType, entityId])
   @@index([actorId, createdAt])
+}
+
+model Notification {
+  id          String           @id @default(uuid()) @db.Uuid
+  recipientId String           @db.Uuid
+  recipient   User             @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+  type        NotificationType
+  entityType  String
+  entityId    String           @db.Uuid
+  villageId   String?          @db.Uuid
+  itemCount   Int              @default(1)
+  message     String
+  reason      String?          @db.Text
+  // The audit entry that caused it. Unique per recipient, so delivering an event twice
+  // (a retry) cannot create a second notification.
+  auditLogId  String           @db.Uuid
+  readAt      DateTime?
+  createdAt   DateTime         @default(now())
+
+  @@unique([auditLogId, recipientId])
+  @@index([recipientId, createdAt])
+  @@index([recipientId, readAt])
 }
